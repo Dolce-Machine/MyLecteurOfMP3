@@ -29,6 +29,8 @@ import androidx.cardview.widget.CardView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
 import android.app.PendingIntent;
+import android.app.RecoverableSecurityException;
+import android.content.IntentSender;
 import android.content.ContentUris;
 import android.net.Uri;
 import androidx.activity.result.ActivityResultLauncher;
@@ -56,8 +58,6 @@ public class MainActivity extends AppCompatActivity {
             MusicService.MusicBinder binder = (MusicService.MusicBinder) service;
             musicService = binder.getService();
             isBound = true;
-
-            musicService.setPlaylist(musiquesFiltrees);
             synchroniserUI();
         }
 
@@ -182,8 +182,7 @@ public class MainActivity extends AppCompatActivity {
 
         listView.setOnItemClickListener((parent, view, position, id) -> {
             if (isBound && musicService != null) {
-                musicService.setPlaylist(musiquesFiltrees);
-                musicService.jouerMusiqueALindex(position);
+                musicService.jouerPlaylist(musiquesFiltrees, position);
                 synchroniserUI();
             }
         });
@@ -241,8 +240,7 @@ public class MainActivity extends AppCompatActivity {
                     musicService.pause();
                 } else {
                     if (musicService.getMusiqueActuelle() == null && !musiquesFiltrees.isEmpty()) {
-                        musicService.setPlaylist(musiquesFiltrees);
-                        musicService.jouerMusiqueALindex(0);
+                        musicService.jouerPlaylist(musiquesFiltrees, 0);
                     } else {
                         musicService.resume();
                     }
@@ -385,28 +383,26 @@ public class MainActivity extends AppCompatActivity {
 
     private final ActivityResultLauncher<IntentSenderRequest> deleteLauncher =
             registerForActivityResult(new ActivityResultContracts.StartIntentSenderForResult(), result -> {
-                if (result.getResultCode() == RESULT_OK) {
-                    if (musiqueASupprimer != null) {
-                        favorisPaths.remove(musiqueASupprimer.cheminFichier);
-                        sauvegarderFavoris();
-                        if (isBound && musicService != null) {
-                            musicService.arreterSiActuelle(musiqueASupprimer.cheminFichier);
-                        }
-                        musiqueASupprimer = null;
-                    }
-                    Toast.makeText(this, "Musique supprimée définitivement", Toast.LENGTH_SHORT).show();
-                    chargerMusiquesDuTelephone();
-                    synchroniserUI();
-                } else {
-                    musiqueASupprimer = null;
+                Musique musique = musiqueASupprimer;
+                musiqueASupprimer = null;
+                if (result.getResultCode() != RESULT_OK || musique == null) {
                     Toast.makeText(this, "Suppression annulée", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    // createDeleteRequest : le système a déjà supprimé le fichier
+                    onSuppressionReussie(musique);
+                } else {
+                    // Android 10 : l'utilisateur a accordé l'accès, il faut relancer la suppression
+                    supprimerDirectement(musique, false);
                 }
             });
+
     private void demanderSuppression(Musique musique) {
         if (musique == null || musique.uri == null) return;
-        musiqueASupprimer = musique;
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            musiqueASupprimer = musique;
             PendingIntent pendingIntent = MediaStore.createDeleteRequest(
                     getContentResolver(),
                     Collections.singletonList(musique.uri)
@@ -414,19 +410,46 @@ public class MainActivity extends AppCompatActivity {
             IntentSenderRequest request = new IntentSenderRequest.Builder(pendingIntent.getIntentSender()).build();
             deleteLauncher.launch(request);
         } else {
+            supprimerDirectement(musique, true);
+        }
+    }
+
+    /**
+     * Suppression via ContentResolver (Android 10 et moins).
+     * Sur Android 10, un fichier non créé par l'app lève une RecoverableSecurityException :
+     * on demande alors l'autorisation à l'utilisateur, une seule fois.
+     */
+    private void supprimerDirectement(Musique musique, boolean demanderAutorisationSiRefus) {
+        try {
             int deleted = getContentResolver().delete(musique.uri, null, null);
             if (deleted > 0) {
-                favorisPaths.remove(musique.cheminFichier);
-                sauvegarderFavoris();
-                if (isBound && musicService != null) {
-                    musicService.arreterSiActuelle(musique.cheminFichier);
-                }
-                Toast.makeText(this, "Musique supprimée définitivement", Toast.LENGTH_SHORT).show();
-                chargerMusiquesDuTelephone();
-                synchroniserUI();
+                onSuppressionReussie(musique);
+            } else {
+                Toast.makeText(this, "Impossible de supprimer ce fichier", Toast.LENGTH_SHORT).show();
             }
-            musiqueASupprimer = null;
+        } catch (SecurityException e) {
+            if (demanderAutorisationSiRefus
+                    && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                    && e instanceof RecoverableSecurityException) {
+                IntentSender sender = ((RecoverableSecurityException) e)
+                        .getUserAction().getActionIntent().getIntentSender();
+                musiqueASupprimer = musique;
+                deleteLauncher.launch(new IntentSenderRequest.Builder(sender).build());
+            } else {
+                Toast.makeText(this, "Suppression non autorisée", Toast.LENGTH_SHORT).show();
+            }
         }
+    }
+
+    private void onSuppressionReussie(Musique musique) {
+        favorisPaths.remove(musique.cheminFichier);
+        sauvegarderFavoris();
+        if (isBound && musicService != null) {
+            musicService.retirerMusique(musique.uri);
+        }
+        Toast.makeText(this, "Musique supprimée définitivement", Toast.LENGTH_SHORT).show();
+        chargerMusiquesDuTelephone();
+        synchroniserUI();
     }
 
     // --- Permissions Audio + Notifications (Pixel 8 / Android 13+) ---
@@ -482,10 +505,9 @@ public class MainActivity extends AppCompatActivity {
             }
         }
 
+        // La playlist du service n'est volontairement pas modifiée ici :
+        // filtrer l'affichage ne doit pas changer le morceau en cours.
         adapter.notifyDataSetChanged();
-        if (isBound && musicService != null) {
-            musicService.setPlaylist(musiquesFiltrees);
-        }
     }
 
     private void chargerFavoris() {

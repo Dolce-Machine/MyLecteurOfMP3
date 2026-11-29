@@ -8,16 +8,22 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.media.MediaPlayer;
+import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
-import java.util.Random;
+import android.os.Looper;
+import android.util.Log;
 import androidx.core.app.NotificationCompat;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Random;
 
 public class MusicService extends Service {
 
+    private static final String TAG = "MusicService";
     private static final String CHANNEL_ID = "MusicChannel";
     private static final int NOTIF_ID = 1;
 
@@ -28,12 +34,20 @@ public class MusicService extends Service {
 
     private MediaPlayer mediaPlayer;
     private boolean isPrepared = false;
+    // L'utilisateur veut-il que la musique joue une fois la préparation terminée ?
+    private boolean lectureDemandee = false;
+    private int erreursConsecutives = 0;
     private final IBinder binder = new MusicBinder();
+    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    private List<MainActivity.Musique> playlist;
+    // Copie privée : la liste affichée par l'activité peut changer (recherche, onglets)
+    // sans affecter la lecture en cours.
+    private final List<MainActivity.Musique> playlist = new ArrayList<>();
     private int currentIndex = -1;
+    private MainActivity.Musique musiqueActuelle = null;
     private boolean isShuffle = false;
     private final Random random = new Random();
+
     public class MusicBinder extends Binder {
         public MusicService getService() {
             return MusicService.this;
@@ -44,7 +58,29 @@ public class MusicService extends Service {
     public void onCreate() {
         super.onCreate();
         mediaPlayer = new MediaPlayer();
+        configurerListeners();
         creerCanalNotification();
+    }
+
+    private void configurerListeners() {
+        mediaPlayer.setOnPreparedListener(mp -> {
+            isPrepared = true;
+            erreursConsecutives = 0;
+            if (lectureDemandee) {
+                mp.start();
+            }
+            if (musiqueActuelle != null) {
+                afficherNotification(musiqueActuelle.titre, lectureDemandee);
+            }
+        });
+
+        mediaPlayer.setOnCompletionListener(mp -> suivant());
+
+        mediaPlayer.setOnErrorListener((mp, what, extra) -> {
+            Log.e(TAG, "Erreur de lecture (what=" + what + ", extra=" + extra + ")");
+            gererErreurLecture();
+            return true; // erreur traitée : ne pas appeler onCompletion
+        });
     }
 
     @Override
@@ -76,12 +112,16 @@ public class MusicService extends Service {
 
     // --- GESTION PLAYLIST ---
 
-    public void setPlaylist(List<MainActivity.Musique> nouvellePlaylist) {
-        this.playlist = nouvellePlaylist;
+    /** Remplace la playlist par une copie de la liste donnée et lance le morceau à l'index. */
+    public void jouerPlaylist(List<MainActivity.Musique> nouvellePlaylist, int index) {
+        playlist.clear();
+        playlist.addAll(nouvellePlaylist);
+        erreursConsecutives = 0;
+        jouerMusiqueALindex(index);
     }
 
-    public void jouerMusiqueALindex(int index) {
-        if (playlist == null || playlist.isEmpty()) return;
+    private void jouerMusiqueALindex(int index) {
+        if (playlist.isEmpty()) return;
 
         if (index >= playlist.size()) {
             index = 0;
@@ -90,55 +130,71 @@ public class MusicService extends Service {
         }
 
         currentIndex = index;
-        MainActivity.Musique musique = playlist.get(currentIndex);
-        jouerMusiqueReelle(musique.cheminFichier, musique.titre);
+        jouerMusique(playlist.get(currentIndex));
     }
 
-    private void jouerMusiqueReelle(String cheminFichier, String titre) {
+    private void jouerMusique(MainActivity.Musique musique) {
+        musiqueActuelle = musique;
+        isPrepared = false;
+        lectureDemandee = true;
+        mediaPlayer.reset();
         try {
-            isPrepared = false;
-            if (mediaPlayer != null) {
-                mediaPlayer.reset();
-            } else {
-                mediaPlayer = new MediaPlayer();
-            }
-
-            mediaPlayer.setDataSource(cheminFichier);
-            mediaPlayer.prepare();
-            isPrepared = true;
-            mediaPlayer.start();
-
-            afficherNotification(titre, true);
-
-            mediaPlayer.setOnCompletionListener(mp -> jouerMusiqueALindex(getProchainIndex()));
-
+            mediaPlayer.setDataSource(musique.cheminFichier);
+            mediaPlayer.prepareAsync(); // préparation hors du thread principal
         } catch (Exception e) {
-            isPrepared = false;
-            e.printStackTrace();
+            Log.e(TAG, "Impossible d'ouvrir " + musique.cheminFichier, e);
+            gererErreurLecture();
         }
+    }
+
+    /** Passe au morceau suivant, sauf si toute la playlist est illisible. */
+    private void gererErreurLecture() {
+        isPrepared = false;
+        erreursConsecutives++;
+        if (erreursConsecutives >= playlist.size()) {
+            Log.e(TAG, "Aucun morceau lisible dans la playlist, arrêt.");
+            arreter();
+            return;
+        }
+        // Posté pour éviter une récursion si setDataSource échoue en boucle
+        handler.post(this::suivant);
+    }
+
+    /** Retire un morceau (supprimé du téléphone) de la playlist ; stoppe la lecture si c'était lui. */
+    public void retirerMusique(Uri uri) {
+        if (uri == null) return;
+        boolean etaitActuelle = musiqueActuelle != null && uri.equals(musiqueActuelle.uri);
+
+        for (int i = playlist.size() - 1; i >= 0; i--) {
+            if (uri.equals(playlist.get(i).uri)) {
+                playlist.remove(i);
+                if (i < currentIndex) currentIndex--;
+            }
+        }
+
+        if (etaitActuelle) {
+            arreter();
+        }
+    }
+
+    private void arreter() {
+        handler.removeCallbacksAndMessages(null);
+        lectureDemandee = false;
+        isPrepared = false;
+        mediaPlayer.reset();
+        musiqueActuelle = null;
+        currentIndex = -1;
+        stopForeground(STOP_FOREGROUND_REMOVE);
     }
 
     // --- CONTRÔLES ---
-    public void arreterSiActuelle(String cheminFichier) {
-        MainActivity.Musique actuelle = getMusiqueActuelle();
-        if (actuelle != null && actuelle.cheminFichier.equals(cheminFichier)) {
-            if (mediaPlayer != null) {
-                if (mediaPlayer.isPlaying()) {
-                    mediaPlayer.stop();
-                }
-                mediaPlayer.reset();
-            }
-            isPrepared = false;
-            currentIndex = -1;
-            stopForeground(STOP_FOREGROUND_REMOVE);
-        }
-    }
+
     public void suivant() {
         jouerMusiqueALindex(getProchainIndex());
     }
 
     public void precedent() {
-        if (isPrepared && mediaPlayer != null && mediaPlayer.getCurrentPosition() > 3000) {
+        if (isPrepared && mediaPlayer.getCurrentPosition() > 3000) {
             mediaPlayer.seekTo(0);
         } else {
             jouerMusiqueALindex(currentIndex - 1);
@@ -146,52 +202,42 @@ public class MusicService extends Service {
     }
 
     public void pause() {
-        if (isPrepared && mediaPlayer != null && mediaPlayer.isPlaying()) {
+        lectureDemandee = false;
+        if (isPrepared && mediaPlayer.isPlaying()) {
             mediaPlayer.pause();
-            MainActivity.Musique actuelle = getMusiqueActuelle();
-            if (actuelle != null) {
-                afficherNotification(actuelle.titre, false);
+            if (musiqueActuelle != null) {
+                afficherNotification(musiqueActuelle.titre, false);
             }
         }
     }
 
     public void resume() {
-        if (isPrepared && mediaPlayer != null && !mediaPlayer.isPlaying()) {
+        if (musiqueActuelle == null) return;
+        lectureDemandee = true; // si la préparation est en cours, la lecture démarrera à la fin
+        if (isPrepared && !mediaPlayer.isPlaying()) {
             mediaPlayer.start();
-            MainActivity.Musique actuelle = getMusiqueActuelle();
-            if (actuelle != null) {
-                afficherNotification(actuelle.titre, true);
-            }
+            afficherNotification(musiqueActuelle.titre, true);
         }
     }
 
     public boolean isPlaying() {
-        return isPrepared && mediaPlayer != null && mediaPlayer.isPlaying();
+        return isPrepared && mediaPlayer.isPlaying();
     }
 
     public MainActivity.Musique getMusiqueActuelle() {
-        if (playlist != null && currentIndex >= 0 && currentIndex < playlist.size()) {
-            return playlist.get(currentIndex);
-        }
-        return null;
+        return musiqueActuelle;
     }
 
     public int getDuration() {
-        if (isPrepared && mediaPlayer != null) {
-            return mediaPlayer.getDuration();
-        }
-        return 0;
+        return isPrepared ? mediaPlayer.getDuration() : 0;
     }
 
     public int getCurrentPosition() {
-        if (isPrepared && mediaPlayer != null) {
-            return mediaPlayer.getCurrentPosition();
-        }
-        return 0;
+        return isPrepared ? mediaPlayer.getCurrentPosition() : 0;
     }
 
     public void seekTo(int position) {
-        if (isPrepared && mediaPlayer != null) {
+        if (isPrepared) {
             mediaPlayer.seekTo(position);
         }
     }
@@ -253,6 +299,7 @@ public class MusicService extends Service {
             startForeground(NOTIF_ID, notification);
         }
     }
+
     public boolean isShuffle() {
         return isShuffle;
     }
@@ -262,7 +309,7 @@ public class MusicService extends Service {
     }
 
     private int getProchainIndex() {
-        if (playlist == null || playlist.isEmpty()) return 0;
+        if (playlist.isEmpty()) return 0;
 
         if (isShuffle && playlist.size() > 1) {
             int nouvelIndex = currentIndex;
@@ -276,10 +323,8 @@ public class MusicService extends Service {
 
     @Override
     public void onDestroy() {
+        handler.removeCallbacksAndMessages(null);
         if (mediaPlayer != null) {
-            if (mediaPlayer.isPlaying()) {
-                mediaPlayer.stop();
-            }
             mediaPlayer.release();
             mediaPlayer = null;
         }
