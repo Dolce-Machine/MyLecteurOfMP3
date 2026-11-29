@@ -789,17 +789,27 @@ public class MainActivity extends AppCompatActivity {
         prefs.edit().putStringSet(KEY_FAVORIS, new HashSet<>(favorisPaths)).apply();
     }
 
+    // Filtre noir et blanc + assombri pour le logo quand la musique n'est pas en favori
+    private static final android.graphics.ColorMatrixColorFilter FILTRE_GRISE;
+    static {
+        android.graphics.ColorMatrix matrice = new android.graphics.ColorMatrix();
+        matrice.setSaturation(0f);
+        android.graphics.ColorMatrix assombrir = new android.graphics.ColorMatrix();
+        assombrir.setScale(0.6f, 0.6f, 0.6f, 1f);
+        matrice.postConcat(assombrir);
+        FILTRE_GRISE = new android.graphics.ColorMatrixColorFilter(matrice);
+    }
+
     private void mettreAJourCouleurLike() {
         if (btnLikeCard == null) return;
+        ImageView iconLike = btnLikeCard.findViewById(R.id.iconLike);
+        if (iconLike == null) return;
 
-        if (isBound && musicService != null && musicService.getMusiqueActuelle() != null) {
-            String cheminActuel = musicService.getMusiqueActuelle().cheminFichier;
-            if (favorisPaths.contains(cheminActuel)) {
-                btnLikeCard.setCardBackgroundColor(0xFF2196F3); // Liké (Bleu)
-                return;
-            }
-        }
-        btnLikeCard.setCardBackgroundColor(0xFF333333); // Non liké (Gris foncé)
+        boolean estFavori = isBound && musicService != null && musicService.getMusiqueActuelle() != null
+                && favorisPaths.contains(musicService.getMusiqueActuelle().cheminFichier);
+
+        // Favori : couleurs d'origine ; sinon : grisé
+        iconLike.setColorFilter(estFavori ? null : FILTRE_GRISE);
     }
     private String formaterTemps(int millisecondes) {
         int totalSecondes = millisecondes / 1000;
