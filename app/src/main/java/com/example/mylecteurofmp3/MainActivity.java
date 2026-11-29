@@ -14,7 +14,11 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.view.View;
+import android.view.WindowManager;
 import android.widget.ArrayAdapter;
+import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageButton;
 import android.widget.ImageView;
 import android.widget.ListView;
@@ -23,11 +27,16 @@ import android.widget.TextView;
 import android.widget.Toast;
 import java.util.Locale;
 import androidx.annotation.NonNull;
+import androidx.activity.OnBackPressedCallback;
+import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SearchView;
 import androidx.cardview.widget.CardView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 import android.app.PendingIntent;
 import android.app.RecoverableSecurityException;
 import android.content.IntentSender;
@@ -38,7 +47,13 @@ import androidx.activity.result.IntentSenderRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
 import java.util.Collections;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 import java.util.List;
 import java.util.Set;
 
@@ -47,6 +62,11 @@ public class MainActivity extends AppCompatActivity {
     private static final int PERMISSION_REQUEST_CODE = 1;
     private static final String PREFS_NAME = "MyLecteurMP3Prefs";
     private static final String KEY_FAVORIS = "musiques_favorites";
+    private static final String KEY_PLAYLISTS = "playlists_json";
+
+    private static final int ONGLET_BIBLIOTHEQUE = 0;
+    private static final int ONGLET_PLAYLISTS = 1;
+    private static final int ONGLET_LIKED = 2;
 
     // --- Connexion au MusicService ---
     private MusicService musicService;
@@ -85,7 +105,17 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private Set<String> favorisPaths = new HashSet<>();
-    private boolean modeFavoris = false;
+    private int ongletActuel = ONGLET_BIBLIOTHEQUE;
+
+    // --- Playlists : nom -> chemins des musiques (ordre d'ajout conservé) ---
+    private final LinkedHashMap<String, List<String>> playlists = new LinkedHashMap<>();
+    private String playlistOuverte = null; // null = on affiche la liste des playlists
+    private final List<String> nomsPlaylistsAffiches = new ArrayList<>();
+    private final List<String> libellesPlaylistsAffiches = new ArrayList<>();
+    private ArrayAdapter<String> adapterPlaylists;
+    private ListView listView;
+    private TextView txtPlaylistOuverte;
+    private OnBackPressedCallback retourPlaylistCallback;
     private String rechercheActuelle = "";
 
     private CardView btnLikeCard;
@@ -94,7 +124,7 @@ public class MainActivity extends AppCompatActivity {
     private List<Musique> toutesLesMusiques;
     private List<Musique> musiquesFiltrees;
 
-    private TextView tabBibliotheque, tabFolders, tabLiked;
+    private TextView tabBibliotheque, tabPlaylists, tabLiked;
     private TextView txtTitreActuel; private TextView txtTempsEcoule, txtDureeTotale;
     private SeekBar seekBar;
     private boolean isUserSeeking = false;
@@ -125,11 +155,35 @@ public class MainActivity extends AppCompatActivity {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        // Edge-to-edge (Android 15+) : on décale le contenu pour qu'il ne passe pas
+        // sous la barre d'état ni sous la barre de navigation du système
+        ViewCompat.setOnApplyWindowInsetsListener(findViewById(R.id.rootLayout), (v, insets) -> {
+            Insets barres = insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(barres.left, barres.top, barres.right, barres.bottom);
+            return insets;
+        });
+
         toutesLesMusiques = new ArrayList<>();
         musiquesFiltrees = new ArrayList<>();
 
-        // 1. Charger les favoris sauvegardés dès le démarrage
+        // 1. Charger les favoris et les playlists sauvegardés dès le démarrage
         chargerFavoris();
+        chargerPlaylists();
+
+        // Bouton retour : dans une playlist ouverte, on revient à la liste des playlists
+        retourPlaylistCallback = new OnBackPressedCallback(false) {
+            @Override
+            public void handleOnBackPressed() {
+                fermerPlaylist();
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, retourPlaylistCallback);
+        txtPlaylistOuverte = findViewById(R.id.txtPlaylistOuverte);
+        txtPlaylistOuverte.setOnClickListener(v -> fermerPlaylist());
+
+        ImageButton btnAddPlaylist = findViewById(R.id.btnAddPlaylist);
+        btnAddPlaylist.setOnClickListener(v -> afficherDialogAjoutPlaylist());
 
         ImageView imgProfile = findViewById(R.id.imgProfile);
         imgProfile.setOnClickListener(v ->
@@ -153,34 +207,58 @@ public class MainActivity extends AppCompatActivity {
         });
         // 2. Onglets
         tabBibliotheque = findViewById(R.id.tabBibliotheque);
-        tabFolders = findViewById(R.id.tabFolders);
+        tabPlaylists = findViewById(R.id.tabPlaylists);
         tabLiked = findViewById(R.id.tabLiked);
 
         tabBibliotheque.setOnClickListener(v -> {
             activerOnglet(tabBibliotheque);
-            modeFavoris = false;
+            ongletActuel = ONGLET_BIBLIOTHEQUE;
             appliquerFiltres();
         });
 
-        tabFolders.setOnClickListener(v -> {
-            activerOnglet(tabFolders);
-            Toast.makeText(this, "Vue Dossiers à brancher", Toast.LENGTH_SHORT).show();
+        tabPlaylists.setOnClickListener(v -> {
+            activerOnglet(tabPlaylists);
+            ongletActuel = ONGLET_PLAYLISTS;
+            playlistOuverte = null;
+            appliquerFiltres();
+            if (playlists.isEmpty()) {
+                Toast.makeText(this, "Aucune playlist : utilise le bouton + pour en créer une", Toast.LENGTH_SHORT).show();
+            }
         });
 
         tabLiked.setOnClickListener(v -> {
             activerOnglet(tabLiked);
-            modeFavoris = true;
+            ongletActuel = ONGLET_LIKED;
             appliquerFiltres();
         });
 
         activerOnglet(tabBibliotheque);
 
         // 3. Liste des musiques
-        ListView listView = findViewById(R.id.listViewMusics);
+        listView = findViewById(R.id.listViewMusics);
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, musiquesFiltrees);
+        adapterPlaylists = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, libellesPlaylistsAffiches);
         listView.setAdapter(adapter);
 
+        // Appui long : supprimer une playlist, retirer une musique de la playlist ouverte,
+        // ou (Bibliothèque / Liked) ajouter la musique à une playlist sans la lancer
+        listView.setOnItemLongClickListener((parent, view, position, id) -> {
+            if (listView.getAdapter() == adapterPlaylists) {
+                confirmerSuppressionPlaylist(nomsPlaylistsAffiches.get(position));
+            } else if (ongletActuel == ONGLET_PLAYLISTS && playlistOuverte != null) {
+                confirmerRetraitDePlaylist(playlistOuverte, musiquesFiltrees.get(position));
+            } else {
+                afficherDialogAjoutPlaylist(musiquesFiltrees.get(position));
+            }
+            return true;
+        });
+
         listView.setOnItemClickListener((parent, view, position, id) -> {
+            if (listView.getAdapter() == adapterPlaylists) {
+                playlistOuverte = nomsPlaylistsAffiches.get(position);
+                appliquerFiltres();
+                return;
+            }
             if (isBound && musicService != null) {
                 musicService.jouerPlaylist(musiquesFiltrees, position);
                 synchroniserUI();
@@ -275,7 +353,7 @@ public class MainActivity extends AppCompatActivity {
                 sauvegarderFavoris();
                 mettreAJourCouleurLike();
 
-                if (modeFavoris) {
+                if (ongletActuel == ONGLET_LIKED) {
                     appliquerFiltres();
                 }
             } else {
@@ -320,7 +398,7 @@ public class MainActivity extends AppCompatActivity {
     private void synchroniserUI() {
         if (isBound && musicService != null) {
             if (btnShuffle != null) {
-                int couleurShuffle = musicService.isShuffle() ? 0xFF2196F3 : 0xFF888888;
+                int couleurShuffle = musicService.isShuffle() ? 0xFF2196F3 : 0xFFFFFFFF;
                 btnShuffle.setColorFilter(couleurShuffle);
             }
 
@@ -338,9 +416,9 @@ public class MainActivity extends AppCompatActivity {
 
     private void activerOnglet(TextView ongletActif) {
         resetOnglet(tabBibliotheque);
-        resetOnglet(tabFolders);
+        resetOnglet(tabPlaylists);
         resetOnglet(tabLiked);
-        ongletActif.setTextColor(0xFF000000);
+        ongletActif.setTextColor(0xFFFFFFFF);
         ongletActif.setTypeface(null, android.graphics.Typeface.BOLD);
     }
 
@@ -444,6 +522,10 @@ public class MainActivity extends AppCompatActivity {
     private void onSuppressionReussie(Musique musique) {
         favorisPaths.remove(musique.cheminFichier);
         sauvegarderFavoris();
+        for (List<String> chemins : playlists.values()) {
+            chemins.remove(musique.cheminFichier);
+        }
+        sauvegarderPlaylists();
         if (isBound && musicService != null) {
             musicService.retirerMusique(musique.uri);
         }
@@ -491,23 +573,209 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    // --- Filtrage combiné : Onglet (Tous / Favoris) + Recherche ---
+    // --- Filtrage combiné : Onglet (Tous / Playlists / Favoris) + Recherche ---
     private void appliquerFiltres() {
-        musiquesFiltrees.clear();
         String requeteNettoyee = nettoyerTexte(rechercheActuelle);
 
-        for (Musique musique : toutesLesMusiques) {
-            boolean matchFavori = !modeFavoris || favorisPaths.contains(musique.cheminFichier);
-            boolean matchRecherche = requeteNettoyee.isEmpty() || nettoyerTexte(musique.titre).contains(requeteNettoyee);
-
-            if (matchFavori && matchRecherche) {
-                musiquesFiltrees.add(musique);
+        if (ongletActuel == ONGLET_PLAYLISTS && playlistOuverte == null) {
+            // Liste des playlists (noms saisis par l'utilisateur)
+            nomsPlaylistsAffiches.clear();
+            libellesPlaylistsAffiches.clear();
+            for (Map.Entry<String, List<String>> entree : playlists.entrySet()) {
+                String nom = entree.getKey();
+                if (requeteNettoyee.isEmpty() || nettoyerTexte(nom).contains(requeteNettoyee)) {
+                    int nb = entree.getValue().size();
+                    nomsPlaylistsAffiches.add(nom);
+                    libellesPlaylistsAffiches.add(nom + "   (" + nb + (nb > 1 ? " titres)" : " titre)"));
+                }
             }
+            if (listView.getAdapter() != adapterPlaylists) listView.setAdapter(adapterPlaylists);
+            adapterPlaylists.notifyDataSetChanged();
+        } else {
+            musiquesFiltrees.clear();
+
+            if (ongletActuel == ONGLET_PLAYLISTS) {
+                // Musiques de la playlist ouverte, dans l'ordre d'ajout
+                Map<String, Musique> parChemin = new HashMap<>();
+                for (Musique musique : toutesLesMusiques) parChemin.put(musique.cheminFichier, musique);
+                List<String> chemins = playlists.get(playlistOuverte);
+                if (chemins != null) {
+                    for (String chemin : chemins) {
+                        Musique musique = parChemin.get(chemin);
+                        if (musique != null && (requeteNettoyee.isEmpty()
+                                || nettoyerTexte(musique.titre).contains(requeteNettoyee))) {
+                            musiquesFiltrees.add(musique);
+                        }
+                    }
+                }
+            } else {
+                boolean modeFavoris = ongletActuel == ONGLET_LIKED;
+                for (Musique musique : toutesLesMusiques) {
+                    boolean matchFavori = !modeFavoris || favorisPaths.contains(musique.cheminFichier);
+                    boolean matchRecherche = requeteNettoyee.isEmpty() || nettoyerTexte(musique.titre).contains(requeteNettoyee);
+
+                    if (matchFavori && matchRecherche) {
+                        musiquesFiltrees.add(musique);
+                    }
+                }
+            }
+
+            // La playlist du service n'est volontairement pas modifiée ici :
+            // filtrer l'affichage ne doit pas changer le morceau en cours.
+            if (listView.getAdapter() != adapter) listView.setAdapter(adapter);
+            adapter.notifyDataSetChanged();
         }
 
-        // La playlist du service n'est volontairement pas modifiée ici :
-        // filtrer l'affichage ne doit pas changer le morceau en cours.
-        adapter.notifyDataSetChanged();
+        boolean dansUnePlaylist = ongletActuel == ONGLET_PLAYLISTS && playlistOuverte != null;
+        txtPlaylistOuverte.setVisibility(dansUnePlaylist ? View.VISIBLE : View.GONE);
+        if (dansUnePlaylist) txtPlaylistOuverte.setText("‹  " + playlistOuverte);
+        retourPlaylistCallback.setEnabled(dansUnePlaylist);
+    }
+
+    private void fermerPlaylist() {
+        playlistOuverte = null;
+        appliquerFiltres();
+    }
+
+    // --- Playlists : fenêtre d'ajout (bouton +) ---
+    private void afficherDialogAjoutPlaylist() {
+        if (!isBound || musicService == null || musicService.getMusiqueActuelle() == null) {
+            Toast.makeText(this, "Lance une musique d'abord", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        afficherDialogAjoutPlaylist(musicService.getMusiqueActuelle());
+    }
+
+    private void afficherDialogAjoutPlaylist(Musique musique) {
+        if (playlists.isEmpty()) {
+            afficherDialogNouvellePlaylist(musique);
+            return;
+        }
+
+        List<String> noms = new ArrayList<>(playlists.keySet());
+        String[] options = new String[noms.size() + 1];
+        options[0] = "+ Créer une nouvelle playlist";
+        for (int i = 0; i < noms.size(); i++) options[i + 1] = noms.get(i);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Ajouter « " + musique.titre + " » à…")
+                .setItems(options, (dialog, which) -> {
+                    if (which == 0) {
+                        afficherDialogNouvellePlaylist(musique);
+                    } else {
+                        ajouterAPlaylist(noms.get(which - 1), musique);
+                    }
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void afficherDialogNouvellePlaylist(Musique musique) {
+        EditText input = new EditText(this);
+        input.setHint("Nom de la playlist");
+        input.setSingleLine(true);
+
+        FrameLayout conteneur = new FrameLayout(this);
+        int marge = (int) (20 * getResources().getDisplayMetrics().density);
+        conteneur.setPadding(marge, marge / 2, marge, 0);
+        conteneur.addView(input);
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Nouvelle playlist")
+                .setView(conteneur)
+                .setPositiveButton("Créer", null) // listener posé après show() pour valider sans fermer
+                .setNegativeButton("Annuler", null)
+                .create();
+
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String nom = input.getText().toString().trim();
+            if (nom.isEmpty()) {
+                input.setError("Entre un nom");
+                return;
+            }
+            ajouterAPlaylist(nom, musique);
+            dialog.dismiss();
+        }));
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE);
+        }
+        dialog.show();
+        input.requestFocus();
+    }
+
+    private void ajouterAPlaylist(String nom, Musique musique) {
+        List<String> chemins = playlists.get(nom);
+        if (chemins == null) {
+            chemins = new ArrayList<>();
+            playlists.put(nom, chemins);
+        }
+        if (chemins.contains(musique.cheminFichier)) {
+            Toast.makeText(this, "Déjà dans « " + nom + " »", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        chemins.add(musique.cheminFichier);
+        sauvegarderPlaylists();
+        Toast.makeText(this, "Ajoutée à « " + nom + " »", Toast.LENGTH_SHORT).show();
+        if (ongletActuel == ONGLET_PLAYLISTS) appliquerFiltres();
+    }
+
+    private void confirmerSuppressionPlaylist(String nom) {
+        new AlertDialog.Builder(this)
+                .setTitle("Supprimer la playlist « " + nom + " » ?")
+                .setMessage("Les musiques restent sur le téléphone.")
+                .setPositiveButton("Supprimer", (d, w) -> {
+                    playlists.remove(nom);
+                    if (nom.equals(playlistOuverte)) playlistOuverte = null;
+                    sauvegarderPlaylists();
+                    appliquerFiltres();
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void confirmerRetraitDePlaylist(String nom, Musique musique) {
+        new AlertDialog.Builder(this)
+                .setTitle("Retirer « " + musique.titre + " » de « " + nom + " » ?")
+                .setPositiveButton("Retirer", (d, w) -> {
+                    List<String> chemins = playlists.get(nom);
+                    if (chemins != null) chemins.remove(musique.cheminFichier);
+                    sauvegarderPlaylists();
+                    appliquerFiltres();
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void chargerPlaylists() {
+        playlists.clear();
+        String json = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_PLAYLISTS, "[]");
+        try {
+            JSONArray tableau = new JSONArray(json);
+            for (int i = 0; i < tableau.length(); i++) {
+                JSONObject objet = tableau.getJSONObject(i);
+                JSONArray musiques = objet.getJSONArray("musiques");
+                List<String> chemins = new ArrayList<>();
+                for (int j = 0; j < musiques.length(); j++) chemins.add(musiques.getString(j));
+                playlists.put(objet.getString("nom"), chemins);
+            }
+        } catch (JSONException e) {
+            playlists.clear();
+        }
+    }
+
+    private void sauvegarderPlaylists() {
+        JSONArray tableau = new JSONArray();
+        for (Map.Entry<String, List<String>> entree : playlists.entrySet()) {
+            try {
+                JSONObject objet = new JSONObject();
+                objet.put("nom", entree.getKey());
+                objet.put("musiques", new JSONArray(entree.getValue()));
+                tableau.put(objet);
+            } catch (JSONException ignored) {
+            }
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(KEY_PLAYLISTS, tableau.toString()).apply();
     }
 
     private void chargerFavoris() {
@@ -531,7 +799,7 @@ public class MainActivity extends AppCompatActivity {
                 return;
             }
         }
-        btnLikeCard.setCardBackgroundColor(0xFFE0E0E0); // Non liké (Gris)
+        btnLikeCard.setCardBackgroundColor(0xFF333333); // Non liké (Gris foncé)
     }
     private String formaterTemps(int millisecondes) {
         int totalSecondes = millisecondes / 1000;

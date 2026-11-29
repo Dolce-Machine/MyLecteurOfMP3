@@ -2,15 +2,29 @@
 <RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
+    android:id="@+id/rootLayout"
     android:layout_height="match_parent"
-    android:background="#FFFFFF">
+    android:background="#000000">
+
+    <!-- 0. Titre de l'application -->
+    <TextView
+        android:id="@+id/txtAppTitle"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_alignParentTop="true"
+        android:paddingHorizontal="16dp"
+        android:paddingTop="12dp"
+        android:text="Pixie Lecteur"
+        android:textColor="#FFFFFF"
+        android:textSize="26sp"
+        android:textStyle="bold" />
 
     <!-- 1. En-tête : Photo de profil + Barre de recherche -->
     <LinearLayout
         android:id="@+id/layoutHeader"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_alignParentTop="true"
+        android:layout_below="@id/txtAppTitle"
         android:orientation="horizontal"
         android:gravity="center_vertical"
         android:padding="16dp">
@@ -22,14 +36,15 @@
             android:layout_marginEnd="12dp"
             app:cardCornerRadius="25dp"
             app:cardElevation="0dp"
-            app:cardBackgroundColor="#E0E0E0">
+            app:cardBackgroundColor="#333333">
 
             <ImageView
                 android:id="@+id/imgProfile"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
                 android:scaleType="centerCrop"
-                android:src="@android:drawable/ic_menu_camera" />
+                android:src="@android:drawable/ic_menu_camera"
+                app:tint="#FFFFFF" />
         </androidx.cardview.widget.CardView>
 
         <!-- La Barre de Recherche -->
@@ -38,7 +53,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:background="#F0F0F0"
+            android:background="#1E1E1E"
             app:iconifiedByDefault="false"
             app:queryBackground="@android:color/transparent"
             app:queryHint="Rechercher une musique..." />
@@ -62,15 +77,15 @@
             android:text="Bibliothèque"
             android:textAlignment="center"
             android:textStyle="bold"
-            android:textColor="#000000"
+            android:textColor="#FFFFFF"
             android:padding="8dp" />
 
         <TextView
-            android:id="@+id/tabFolders"
+            android:id="@+id/tabPlaylists"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="Folders"
+            android:text="Playlists"
             android:textAlignment="center"
             android:textColor="#888888"
             android:padding="8dp" />
@@ -86,15 +101,29 @@
             android:padding="8dp" />
     </LinearLayout>
 
+    <!-- 2b. Nom de la playlist ouverte (cliquable pour revenir à la liste des playlists) -->
+    <TextView
+        android:id="@+id/txtPlaylistOuverte"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_below="@id/layoutTabs"
+        android:background="?attr/selectableItemBackground"
+        android:paddingHorizontal="16dp"
+        android:paddingVertical="8dp"
+        android:textColor="#FFFFFF"
+        android:textSize="18sp"
+        android:textStyle="bold"
+        android:visibility="gone" />
+
     <!-- 3. Espace central (La liste interactive des MP3) -->
     <ListView
         android:id="@+id/listViewMusics"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:layout_above="@id/layoutMiniLecteur"
-        android:layout_below="@id/layoutTabs"
+        android:layout_below="@id/txtPlaylistOuverte"
         android:layout_marginHorizontal="16dp"
-        android:divider="#E0E0E0"
+        android:divider="#333333"
         android:dividerHeight="1dp" />
 
     <!-- 4. Le Mini-Lecteur Ergonomique en bas de l'écran -->
@@ -105,11 +134,11 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_alignParentBottom="true"
-            android:background="#F8F8F8"
+            android:background="#121212"
             android:elevation="16dp"
             android:orientation="vertical"
             android:paddingTop="12dp"
-            android:paddingBottom="24dp">
+            android:paddingBottom="12dp">
 
             <!-- Ligne 1 : Titre + Bouton Like -->
             <LinearLayout
@@ -128,16 +157,26 @@
                     android:text="Aucune musique"
                     android:textSize="15sp"
                     android:textStyle="bold"
-                    android:textColor="#000000"
+                    android:textColor="#FFFFFF"
                     android:singleLine="true"
                     android:ellipsize="end"
                     android:layout_marginEnd="12dp" />
+
+                <ImageButton
+                    android:id="@+id/btnAddPlaylist"
+                    android:layout_width="40dp"
+                    android:layout_height="40dp"
+                    android:layout_marginEnd="8dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:contentDescription="Ajouter à une playlist"
+                    android:src="@android:drawable/ic_input_add"
+                    app:tint="#FFFFFF" />
 
                 <androidx.cardview.widget.CardView
                     android:id="@+id/btnLikeCard"
                     android:layout_width="40dp"
                     android:layout_height="40dp"
-                    app:cardBackgroundColor="#E0E0E0"
+                    app:cardBackgroundColor="#333333"
                     app:cardCornerRadius="20dp"
                     app:cardElevation="2dp">
 
@@ -165,7 +204,7 @@
                     android:layout_height="wrap_content"
                     android:text="00:00"
                     android:textSize="12sp"
-                    android:textColor="#666666" />
+                    android:textColor="#AAAAAA" />
 
                 <SeekBar
                     android:id="@+id/seekBar"
@@ -180,7 +219,7 @@
                     android:layout_height="wrap_content"
                     android:text="00:00"
                     android:textSize="12sp"
-                    android:textColor="#666666" />
+                    android:textColor="#AAAAAA" />
             </LinearLayout>
 
             <!-- Ligne 3 : Les 5 Contrôles de lecture bien répartis -->
@@ -199,7 +238,7 @@
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:contentDescription="Lecture aléatoire"
                     android:src="@android:drawable/ic_menu_sort_by_size"
-                    app:tint="#888888" />
+                    app:tint="#FFFFFF" />
 
                 <ImageButton
                     android:id="@+id/btnPrev"
@@ -207,7 +246,8 @@
                     android:layout_height="48dp"
                     android:layout_marginEnd="16dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:src="@android:drawable/ic_media_previous" />
+                    android:src="@android:drawable/ic_media_previous"
+                    app:tint="#FFFFFF" />
 
                 <ImageButton
                     android:id="@+id/btnPlayPause"
@@ -215,7 +255,8 @@
                     android:layout_height="64dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:scaleType="fitCenter"
-                    android:src="@android:drawable/ic_media_play" />
+                    android:src="@android:drawable/ic_media_play"
+                    app:tint="#FFFFFF" />
 
                 <ImageButton
                     android:id="@+id/btnNext"
@@ -223,7 +264,8 @@
                     android:layout_height="48dp"
                     android:layout_marginStart="16dp"
                     android:background="?attr/selectableItemBackgroundBorderless"
-                    android:src="@android:drawable/ic_media_next" />
+                    android:src="@android:drawable/ic_media_next"
+                    app:tint="#FFFFFF" />
 
                 <ImageButton
                     android:id="@+id/btnDelete"
@@ -233,7 +275,7 @@
                     android:background="?attr/selectableItemBackgroundBorderless"
                     android:contentDescription="Supprimer la musique"
                     android:src="@android:drawable/ic_menu_delete"
-                    app:tint="#D32F2F" />
+                    app:tint="#FFFFFF" />
             </LinearLayout>
 
 

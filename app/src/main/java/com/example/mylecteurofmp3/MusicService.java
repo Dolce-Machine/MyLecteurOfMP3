@@ -5,8 +5,14 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.media.MediaPlayer;
 import android.net.Uri;
 import android.os.Binder;
@@ -16,6 +22,7 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.ContextCompat;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -48,6 +55,56 @@ public class MusicService extends Service {
     private boolean isShuffle = false;
     private final Random random = new Random();
 
+    // --- Focus audio ---
+    private AudioManager audioManager;
+    private AudioFocusRequest audioFocusRequest; // API 26+
+    private boolean aLeFocus = false;
+    // Vrai si on a mis en pause à cause d'une perte de focus temporaire (appel, assistant vocal...)
+    private boolean repriseApresPerteTemporaire = false;
+    private static final float VOLUME_NORMAL = 1.0f;
+    private static final float VOLUME_ATTENUE = 0.2f;
+
+    private final AudioManager.OnAudioFocusChangeListener focusListener = changement -> {
+        switch (changement) {
+            case AudioManager.AUDIOFOCUS_GAIN:
+                mediaPlayer.setVolume(VOLUME_NORMAL, VOLUME_NORMAL);
+                if (repriseApresPerteTemporaire) {
+                    repriseApresPerteTemporaire = false;
+                    resume();
+                }
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS:
+                // Une autre app prend la main durablement : pause et on rend le focus
+                pause();
+                abandonnerFocus();
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                // Pause, puis reprise automatique au retour du focus
+                if (isPlaying() || (lectureDemandee && !isPrepared)) {
+                    pauseInterne();
+                    repriseApresPerteTemporaire = true;
+                }
+                break;
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                // Notification, GPS : depuis Android 8 le système baisse le volume tout seul
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+                    mediaPlayer.setVolume(VOLUME_ATTENUE, VOLUME_ATTENUE);
+                }
+                break;
+        }
+    };
+
+    // --- Casque débranché / Bluetooth déconnecté ---
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
+                // Évite que la musique bascule à fond sur le haut-parleur
+                pause();
+            }
+        }
+    };
+
     public class MusicBinder extends Binder {
         public MusicService getService() {
             return MusicService.this;
@@ -57,9 +114,31 @@ public class MusicService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+
+        AudioAttributes attributs = new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build();
+
         mediaPlayer = new MediaPlayer();
+        mediaPlayer.setAudioAttributes(attributs);
         configurerListeners();
         creerCanalNotification();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attributs)
+                    .setOnAudioFocusChangeListener(focusListener, handler)
+                    .build();
+        }
+
+        ContextCompat.registerReceiver(
+                this,
+                noisyReceiver,
+                new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+        );
     }
 
     private void configurerListeners() {
@@ -67,10 +146,9 @@ public class MusicService extends Service {
             isPrepared = true;
             erreursConsecutives = 0;
             if (lectureDemandee) {
-                mp.start();
-            }
-            if (musiqueActuelle != null) {
-                afficherNotification(musiqueActuelle.titre, lectureDemandee);
+                demarrerLecture();
+            } else if (musiqueActuelle != null) {
+                afficherNotification(musiqueActuelle.titre, false);
             }
         });
 
@@ -81,6 +159,45 @@ public class MusicService extends Service {
             gererErreurLecture();
             return true; // erreur traitée : ne pas appeler onCompletion
         });
+    }
+
+    // --- FOCUS AUDIO ---
+
+    private boolean demanderFocus() {
+        if (aLeFocus) return true;
+        int resultat;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            resultat = audioManager.requestAudioFocus(audioFocusRequest);
+        } else {
+            resultat = audioManager.requestAudioFocus(
+                    focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+        }
+        aLeFocus = resultat == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        return aLeFocus;
+    }
+
+    private void abandonnerFocus() {
+        if (!aLeFocus) return;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            audioManager.abandonAudioFocusRequest(audioFocusRequest);
+        } else {
+            audioManager.abandonAudioFocus(focusListener);
+        }
+        aLeFocus = false;
+    }
+
+    /** Démarre réellement le son, seulement si le système nous accorde le focus audio. */
+    private void demarrerLecture() {
+        if (!demanderFocus()) {
+            // Ex. : appel téléphonique en cours -> on ne joue pas
+            Log.w(TAG, "Focus audio refusé, lecture non démarrée");
+            lectureDemandee = false;
+            if (musiqueActuelle != null) afficherNotification(musiqueActuelle.titre, false);
+            return;
+        }
+        mediaPlayer.setVolume(VOLUME_NORMAL, VOLUME_NORMAL);
+        mediaPlayer.start();
+        if (musiqueActuelle != null) afficherNotification(musiqueActuelle.titre, true);
     }
 
     @Override
@@ -137,6 +254,7 @@ public class MusicService extends Service {
         musiqueActuelle = musique;
         isPrepared = false;
         lectureDemandee = true;
+        repriseApresPerteTemporaire = false;
         mediaPlayer.reset();
         try {
             mediaPlayer.setDataSource(musique.cheminFichier);
@@ -180,8 +298,10 @@ public class MusicService extends Service {
     private void arreter() {
         handler.removeCallbacksAndMessages(null);
         lectureDemandee = false;
+        repriseApresPerteTemporaire = false;
         isPrepared = false;
         mediaPlayer.reset();
+        abandonnerFocus();
         musiqueActuelle = null;
         currentIndex = -1;
         stopForeground(STOP_FOREGROUND_REMOVE);
@@ -201,7 +321,13 @@ public class MusicService extends Service {
         }
     }
 
+    /** Pause voulue par l'utilisateur (bouton, notification, casque débranché, perte durable du focus). */
     public void pause() {
+        repriseApresPerteTemporaire = false;
+        pauseInterne();
+    }
+
+    private void pauseInterne() {
         lectureDemandee = false;
         if (isPrepared && mediaPlayer.isPlaying()) {
             mediaPlayer.pause();
@@ -213,10 +339,10 @@ public class MusicService extends Service {
 
     public void resume() {
         if (musiqueActuelle == null) return;
+        repriseApresPerteTemporaire = false;
         lectureDemandee = true; // si la préparation est en cours, la lecture démarrera à la fin
         if (isPrepared && !mediaPlayer.isPlaying()) {
-            mediaPlayer.start();
-            afficherNotification(musiqueActuelle.titre, true);
+            demarrerLecture();
         }
     }
 
@@ -324,6 +450,8 @@ public class MusicService extends Service {
     @Override
     public void onDestroy() {
         handler.removeCallbacksAndMessages(null);
+        unregisterReceiver(noisyReceiver);
+        abandonnerFocus();
         if (mediaPlayer != null) {
             mediaPlayer.release();
             mediaPlayer = null;
