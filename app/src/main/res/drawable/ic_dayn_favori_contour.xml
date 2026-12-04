@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Tête Dayn.os, version CONTOUR = musique pas en favori. Mêmes formes que la version pleine, en trait. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Tête -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.4"
+        android:strokeLineJoin="round"
+        android:pathData="M12,2.7C8,2.7 5.7,5.4 5.7,9.5L5.7,13C5.7,16.6 8.4,19.8 12,19.8C15.6,19.8 18.3,16.6 18.3,13L18.3,9.5C18.3,5.4 16,2.7 12,2.7Z" />
+    <!-- Bord de la visière + arête centrale du casque -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1"
+        android:strokeLineCap="round"
+        android:pathData="M7,9.1Q12,6.4 17,9.1 M12,3.4L12,6.6" />
+    <!-- Sourire -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1"
+        android:strokeLineCap="round"
+        android:pathData="M9.6,15.2Q12,16.9 14.4,15.2" />
+    <!-- Yeux -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M8.75,11.8A0.8,0.8 0,1 1,10.35,11.8A0.8,0.8 0,1 1,8.75,11.8Z M13.65,11.8A0.8,0.8 0,1 1,15.25,11.8A0.8,0.8 0,1 1,13.65,11.8Z" />
+    <!-- Oreillettes + cou -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1"
+        android:strokeLineJoin="round"
+        android:pathData="M3.5,10.1L4.1,10.1L4.1,13.9L3.5,13.9Q3.1,13.9 3.1,13.5L3.1,10.5Q3.1,10.1 3.5,10.1Z M20.5,10.1L19.9,10.1L19.9,13.9L20.5,13.9Q20.9,13.9 20.9,13.5L20.9,10.5Q20.9,10.1 20.5,10.1Z M8.9,21.5L15.1,21.5L15.8,22.7L8.2,22.7Z" />
+</vector>

@@ -99,6 +99,16 @@
             android:textAlignment="center"
             android:textColor="#888888"
             android:padding="8dp" />
+
+        <TextView
+            android:id="@+id/tabTipTop"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Tip Top"
+            android:textAlignment="center"
+            android:textColor="#888888"
+            android:padding="8dp" />
     </LinearLayout>
 
     <!-- 2b. Nom de la playlist ouverte (cliquable pour revenir à la liste des playlists) -->

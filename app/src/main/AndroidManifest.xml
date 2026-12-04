@@ -31,10 +31,28 @@
         </activity>
 
 
+        <!-- Service Media3 : lecteur dans le volet de notifications et sur l'écran verrouillé.
+             exported="true" + intent-filter : requis pour que le système et les contrôleurs
+             (Bluetooth, Android Auto, Wear OS) se connectent à la MediaSession. -->
         <service
             android:name=".MusicService"
             android:foregroundServiceType="mediaPlayback"
-            android:exported="false" />
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+
+        <!-- Reçoit les touches du casque / de la voiture même quand le service est arrêté
+             (ex. app fermée), puis relance la lecture via onPlaybackResumption. -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
 
     </application>
 </manifest>

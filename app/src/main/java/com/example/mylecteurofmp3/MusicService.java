@@ -1,109 +1,84 @@
 package com.example.mylecteurofmp3;
 
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.PendingIntent;
-import android.app.Service;
-import android.content.BroadcastReceiver;
-import android.content.Context;
 import android.content.Intent;
-import android.content.IntentFilter;
-import android.content.pm.ServiceInfo;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
-import android.media.AudioManager;
-import android.media.MediaPlayer;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Binder;
 import android.os.Build;
-import android.os.Handler;
+import android.os.Bundle;
 import android.os.IBinder;
-import android.os.Looper;
 import android.util.Log;
-import androidx.core.app.NotificationCompat;
-import androidx.core.content.ContextCompat;
+import android.view.KeyEvent;
 
+import androidx.annotation.NonNull;
+import androidx.annotation.Nullable;
+import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MediaMetadata;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.common.Player;
+import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.session.CommandButton;
+import androidx.media3.session.DefaultMediaNotificationProvider;
+import androidx.media3.session.MediaSession;
+import androidx.media3.session.MediaSessionService;
+import androidx.media3.session.SessionCommand;
+import androidx.media3.session.SessionCommands;
+import androidx.media3.session.SessionResult;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.Futures;
+import com.google.common.util.concurrent.ListenableFuture;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Random;
 
-public class MusicService extends Service {
+/**
+ * Service de lecture basé sur Media3 :
+ * - ExoPlayer gère le focus audio, le casque débranché et le wake lock ;
+ * - la MediaSession publie le lecteur dans le volet de notifications et sur l'écran verrouillé ;
+ * - MediaSessionService passe le service en foreground pendant la lecture et gère la notification ;
+ * - le bouton Favori (logo Dayn.os) est une commande personnalisée de la session.
+ *
+ * L'activité se lie au service avec {@link #ACTION_BIND_LOCAL} pour récupérer le {@link MusicBinder}.
+ */
+public class MusicService extends MediaSessionService {
 
     private static final String TAG = "MusicService";
-    private static final String CHANNEL_ID = "MusicChannel";
-    private static final int NOTIF_ID = 1;
 
-    // Actions pour les boutons de la notification
-    public static final String ACTION_PREV = "com.example.mylecteurofmp3.PREV";
-    public static final String ACTION_PLAY_PAUSE = "com.example.mylecteurofmp3.PLAY_PAUSE";
-    public static final String ACTION_NEXT = "com.example.mylecteurofmp3.NEXT";
+    /** Action utilisée par MainActivity pour obtenir le binder local (les autres binds vont à Media3). */
+    public static final String ACTION_BIND_LOCAL = "com.example.mylecteurofmp3.BIND_LOCAL";
 
-    private MediaPlayer mediaPlayer;
-    private boolean isPrepared = false;
-    // L'utilisateur veut-il que la musique joue une fois la préparation terminée ?
-    private boolean lectureDemandee = false;
-    private int erreursConsecutives = 0;
+    /** Commande personnalisée « Ajouter / retirer des favoris ». */
+    private static final String COMMANDE_FAVORI = "com.example.mylecteurofmp3.FAVORI";
+    private static final SessionCommand SESSION_COMMANDE_FAVORI =
+            new SessionCommand(COMMANDE_FAVORI, Bundle.EMPTY);
+
+    // Dernière file de lecture, pour reprendre la lecture depuis le casque / la voiture
+    // même si le service a été arrêté entre-temps.
+    private static final String KEY_FILE_LECTURE = "file_lecture_json";
+
     private final IBinder binder = new MusicBinder();
-    private final Handler handler = new Handler(Looper.getMainLooper());
 
-    // Copie privée : la liste affichée par l'activité peut changer (recherche, onglets)
-    // sans affecter la lecture en cours.
+    private ExoPlayer player;
+    private MediaSession mediaSession;
+
+    // Copie privée, parallèle aux MediaItems du player : la liste affichée par l'activité
+    // peut changer (recherche, onglets) sans affecter la lecture en cours.
     private final List<MainActivity.Musique> playlist = new ArrayList<>();
-    private int currentIndex = -1;
-    private MainActivity.Musique musiqueActuelle = null;
-    private boolean isShuffle = false;
-    private final Random random = new Random();
 
-    // --- Focus audio ---
-    private AudioManager audioManager;
-    private AudioFocusRequest audioFocusRequest; // API 26+
-    private boolean aLeFocus = false;
-    // Vrai si on a mis en pause à cause d'une perte de focus temporaire (appel, assistant vocal...)
-    private boolean repriseApresPerteTemporaire = false;
-    private static final float VOLUME_NORMAL = 1.0f;
-    private static final float VOLUME_ATTENUE = 0.2f;
-
-    private final AudioManager.OnAudioFocusChangeListener focusListener = changement -> {
-        switch (changement) {
-            case AudioManager.AUDIOFOCUS_GAIN:
-                mediaPlayer.setVolume(VOLUME_NORMAL, VOLUME_NORMAL);
-                if (repriseApresPerteTemporaire) {
-                    repriseApresPerteTemporaire = false;
-                    resume();
-                }
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS:
-                // Une autre app prend la main durablement : pause et on rend le focus
-                pause();
-                abandonnerFocus();
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                // Pause, puis reprise automatique au retour du focus
-                if (isPlaying() || (lectureDemandee && !isPrepared)) {
-                    pauseInterne();
-                    repriseApresPerteTemporaire = true;
-                }
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                // Notification, GPS : depuis Android 8 le système baisse le volume tout seul
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
-                    mediaPlayer.setVolume(VOLUME_ATTENUE, VOLUME_ATTENUE);
-                }
-                break;
-        }
-    };
-
-    // --- Casque débranché / Bluetooth déconnecté ---
-    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
-        @Override
-        public void onReceive(Context context, Intent intent) {
-            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())) {
-                // Évite que la musique bascule à fond sur le haut-parleur
-                pause();
-            }
-        }
-    };
+    private boolean ecouteComptee = false; // l'écoute du morceau actuel a-t-elle déjà été comptée ?
+    private int erreursConsecutives = 0;
+    private byte[] logoPochette; // logo Dayn.os affiché comme pochette (large icon)
 
     public class MusicBinder extends Binder {
         public MusicService getService() {
@@ -111,351 +86,436 @@ public class MusicService extends Service {
         }
     }
 
+    // Favori modifié depuis l'app -> on met à jour l'icône du bouton dans la notification
+    private final SharedPreferences.OnSharedPreferenceChangeListener favorisListener = (prefs, cle) -> {
+        if (Favoris.KEY_FAVORIS.equals(cle)) majBoutonFavori();
+    };
+
     @Override
     public void onCreate() {
         super.onCreate();
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
-        AudioAttributes attributs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+        player = new ExoPlayer.Builder(this)
+                .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(C.USAGE_MEDIA)
+                        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                        .build(), /* handleAudioFocus= */ true) // pause pendant un appel, reprise après
+                .setHandleAudioBecomingNoisy(true)                // casque débranché -> pause
+                .setWakeMode(C.WAKE_MODE_LOCAL)                   // le CPU reste éveillé écran éteint
+                .build();
+        player.setRepeatMode(Player.REPEAT_MODE_ALL); // comme avant : après le dernier, on revient au premier
+        player.addListener(new EcouteurPlayer());
+
+        // Ouvre l'app quand on touche le lecteur dans le volet / l'écran verrouillé
+        PendingIntent ouvrirApp = PendingIntent.getActivity(
+                this, 0,
+                new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        mediaSession = new MediaSession.Builder(this, player)
+                .setSessionActivity(ouvrirApp)
+                .setCallback(new CallbackSession())
+                .setMediaButtonPreferences(ImmutableList.of(creerBoutonFavori(false)))
                 .build();
 
-        mediaPlayer = new MediaPlayer();
-        mediaPlayer.setAudioAttributes(attributs);
-        configurerListeners();
-        creerCanalNotification();
+        // Petite icône de la barre d'état : tête Dayn.os monochrome
+        DefaultMediaNotificationProvider notificationProvider =
+                new DefaultMediaNotificationProvider.Builder(this)
+                        .setChannelName(R.string.canal_lecture)
+                        .build();
+        notificationProvider.setSmallIcon(R.drawable.ic_stat_dayn);
+        setMediaNotificationProvider(notificationProvider);
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                    .setAudioAttributes(attributs)
-                    .setOnAudioFocusChangeListener(focusListener, handler)
+        // Indispensable : l'activité se lie via un binder local (pas via un MediaController),
+        // donc Media3 n'ajouterait jamais la session tout seul -> aucune notification,
+        // ni dans le volet ni sur l'écran verrouillé. On l'enregistre explicitement.
+        addSession(mediaSession);
+
+        logoPochette = lireRessource(R.drawable.dayn_logo);
+        Favoris.prefs(this).registerOnSharedPreferenceChangeListener(favorisListener);
+    }
+
+    @Nullable
+    @Override
+    public MediaSession onGetSession(@NonNull MediaSession.ControllerInfo controllerInfo) {
+        return mediaSession;
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(@Nullable Intent intent) {
+        if (intent != null && ACTION_BIND_LOCAL.equals(intent.getAction())) {
+            return binder;
+        }
+        return super.onBind(intent); // contrôleurs Media3 / système
+    }
+
+    @Override
+    public void onTaskRemoved(@Nullable Intent rootIntent) {
+        // App balayée depuis les récents : on arrête seulement si rien ne joue
+        if (!player.getPlayWhenReady() || player.getMediaItemCount() == 0) {
+            stopSelf();
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        Favoris.prefs(this).unregisterOnSharedPreferenceChangeListener(favorisListener);
+        if (mediaSession != null) {
+            mediaSession.release();
+            mediaSession = null;
+        }
+        if (player != null) {
+            player.release();
+            player = null;
+        }
+        super.onDestroy();
+    }
+
+    // --- MEDIA SESSION : bouton Favori ---
+
+    private class CallbackSession implements MediaSession.Callback {
+
+        @NonNull
+        @Override
+        public MediaSession.ConnectionResult onConnect(@NonNull MediaSession session,
+                                                       @NonNull MediaSession.ControllerInfo controller) {
+            // Autorise la commande Favori pour tous les contrôleurs (notification, écran verrouillé,
+            // Bluetooth, Android Auto...) et leur envoie l'état actuel du bouton.
+            SessionCommands commandes = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS
+                    .buildUpon()
+                    .add(SESSION_COMMANDE_FAVORI)
+                    .build();
+            return new MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                    .setAvailableSessionCommands(commandes)
+                    .setMediaButtonPreferences(ImmutableList.of(creerBoutonFavori(estFavoriActuel())))
                     .build();
         }
 
-        ContextCompat.registerReceiver(
-                this,
-                noisyReceiver,
-                new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY),
-                ContextCompat.RECEIVER_NOT_EXPORTED
-        );
-    }
-
-    private void configurerListeners() {
-        mediaPlayer.setOnPreparedListener(mp -> {
-            isPrepared = true;
-            erreursConsecutives = 0;
-            if (lectureDemandee) {
-                demarrerLecture();
-            } else if (musiqueActuelle != null) {
-                afficherNotification(musiqueActuelle.titre, false);
+        @NonNull
+        @Override
+        public ListenableFuture<SessionResult> onCustomCommand(@NonNull MediaSession session,
+                                                               @NonNull MediaSession.ControllerInfo controller,
+                                                               @NonNull SessionCommand commande,
+                                                               @NonNull Bundle args) {
+            if (COMMANDE_FAVORI.equals(commande.customAction)) {
+                MainActivity.Musique actuelle = getMusiqueActuelle();
+                if (actuelle != null) {
+                    // L'écriture déclenche favorisListener -> majBoutonFavori()
+                    Favoris.basculer(MusicService.this, actuelle.cheminFichier);
+                    majBoutonFavori(); // mise à jour immédiate de l'icône
+                }
+                return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_SUCCESS));
             }
-        });
-
-        mediaPlayer.setOnCompletionListener(mp -> suivant());
-
-        mediaPlayer.setOnErrorListener((mp, what, extra) -> {
-            Log.e(TAG, "Erreur de lecture (what=" + what + ", extra=" + extra + ")");
-            gererErreurLecture();
-            return true; // erreur traitée : ne pas appeler onCompletion
-        });
-    }
-
-    // --- FOCUS AUDIO ---
-
-    private boolean demanderFocus() {
-        if (aLeFocus) return true;
-        int resultat;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            resultat = audioManager.requestAudioFocus(audioFocusRequest);
-        } else {
-            resultat = audioManager.requestAudioFocus(
-                    focusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN);
+            return Futures.immediateFuture(new SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED));
         }
-        aLeFocus = resultat == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-        return aLeFocus;
-    }
 
-    private void abandonnerFocus() {
-        if (!aLeFocus) return;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioManager.abandonAudioFocusRequest(audioFocusRequest);
-        } else {
-            audioManager.abandonAudioFocus(focusListener);
+        /**
+         * Touches multimédia : casque Bluetooth, voiture (AVRCP), clavier, bouton filaire.
+         * Suivant / Précédent sont traités ici explicitement, y compris les variantes
+         * SKIP_FORWARD / SKIP_BACKWARD envoyées par certains autoradios et casques.
+         * Lecture/Pause est laissé à Media3 (qui gère aussi le double appui = suivant
+         * sur les casques à un seul bouton).
+         */
+        @Override
+        public boolean onMediaButtonEvent(@NonNull MediaSession session,
+                                          @NonNull MediaSession.ControllerInfo controller,
+                                          @NonNull Intent intent) {
+            KeyEvent touche = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                    ? intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent.class)
+                    : intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+            if (touche == null) return false;
+            Log.d(TAG, "Touche média " + KeyEvent.keyCodeToString(touche.getKeyCode())
+                    + " action=" + touche.getAction() + " depuis " + controller.getPackageName());
+
+            boolean versLeSuivant;
+            switch (touche.getKeyCode()) {
+                case KeyEvent.KEYCODE_MEDIA_NEXT:
+                case KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD:
+                    versLeSuivant = true;
+                    break;
+                case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
+                case KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD:
+                    versLeSuivant = false;
+                    break;
+                default:
+                    return false; // Lecture/Pause, Stop... : comportement Media3 par défaut
+            }
+            // On agit à l'appui (une seule fois) ; le relâchement est simplement consommé
+            if (touche.getAction() == KeyEvent.ACTION_DOWN && touche.getRepeatCount() == 0) {
+                if (player.getMediaItemCount() == 0) {
+                    return false; // rien en mémoire : Media3 tentera une reprise de lecture
+                }
+                if (versLeSuivant) suivant(); else precedent();
+            }
+            return true;
         }
-        aLeFocus = false;
-    }
 
-    /** Démarre réellement le son, seulement si le système nous accorde le focus audio. */
-    private void demarrerLecture() {
-        if (!demanderFocus()) {
-            // Ex. : appel téléphonique en cours -> on ne joue pas
-            Log.w(TAG, "Focus audio refusé, lecture non démarrée");
-            lectureDemandee = false;
-            if (musiqueActuelle != null) afficherNotification(musiqueActuelle.titre, false);
-            return;
+        /** Appui sur Lecture (casque, voiture, carte « reprendre » d'Android) alors que rien n'est chargé. */
+        @NonNull
+        @Override
+        public ListenableFuture<MediaSession.MediaItemsWithStartPosition> onPlaybackResumption(
+                @NonNull MediaSession session, @NonNull MediaSession.ControllerInfo controller) {
+            MediaSession.MediaItemsWithStartPosition reprise = restaurerFileLecture();
+            if (reprise == null) {
+                return Futures.immediateFailedFuture(new UnsupportedOperationException("Aucune lecture à reprendre"));
+            }
+            return Futures.immediateFuture(reprise);
         }
-        mediaPlayer.setVolume(VOLUME_NORMAL, VOLUME_NORMAL);
-        mediaPlayer.start();
-        if (musiqueActuelle != null) afficherNotification(musiqueActuelle.titre, true);
     }
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && intent.getAction() != null) {
-            switch (intent.getAction()) {
-                case ACTION_PREV:
-                    precedent();
-                    break;
-                case ACTION_PLAY_PAUSE:
-                    if (isPlaying()) {
-                        pause();
-                    } else {
-                        resume();
-                    }
-                    break;
-                case ACTION_NEXT:
-                    suivant();
-                    break;
+    /**
+     * Bouton Favori : logo plein = en favori, logo en contour = pas en favori.
+     * SLOT_OVERFLOW = emplacement « action personnalisée », à droite de Précédent / Lecture / Suivant.
+     */
+    private CommandButton creerBoutonFavori(boolean estFavori) {
+        return new CommandButton.Builder(estFavori
+                        ? CommandButton.ICON_HEART_FILLED
+                        : CommandButton.ICON_HEART_UNFILLED)
+                .setCustomIconResId(estFavori
+                        ? R.drawable.ic_dayn_favori_plein
+                        : R.drawable.ic_dayn_favori_contour)
+                .setDisplayName(getString(estFavori ? R.string.retirer_favoris : R.string.ajouter_favoris))
+                .setSessionCommand(SESSION_COMMANDE_FAVORI)
+                .setSlots(CommandButton.SLOT_OVERFLOW)
+                .build();
+    }
+
+    private boolean estFavoriActuel() {
+        MainActivity.Musique actuelle = getMusiqueActuelle();
+        return actuelle != null && Favoris.estFavori(this, actuelle.cheminFichier);
+    }
+
+    /** Republie le bouton Favori : la notification et l'écran verrouillé se mettent à jour. */
+    private void majBoutonFavori() {
+        if (mediaSession == null) return;
+        mediaSession.setMediaButtonPreferences(ImmutableList.of(creerBoutonFavori(estFavoriActuel())));
+    }
+
+    // --- ÉCOUTE DU PLAYER ---
+
+    private class EcouteurPlayer implements Player.Listener {
+
+        @Override
+        public void onMediaItemTransition(@Nullable MediaItem mediaItem, int raison) {
+            ecouteComptee = false; // nouveau morceau (ou même morceau relancé par la répétition)
+            majBoutonFavori();     // l'icône suit le favori du nouveau morceau
+            sauvegarderFileLecture();
+        }
+
+        @Override
+        public void onIsPlayingChanged(boolean enLecture) {
+            if (!enLecture) sauvegarderFileLecture(); // garde la position pour une reprise
+            // Une écoute est comptée une seule fois par lancement du morceau (pas à chaque reprise après pause)
+            if (enLecture && !ecouteComptee) {
+                MainActivity.Musique actuelle = getMusiqueActuelle();
+                if (actuelle != null) {
+                    ecouteComptee = true;
+                    StatsEcoute.incrementer(MusicService.this, actuelle.cheminFichier);
+                }
             }
         }
-        return START_NOT_STICKY;
-    }
 
-    @Override
-    public IBinder onBind(Intent intent) {
-        return binder;
+        @Override
+        public void onPlaybackStateChanged(int etat) {
+            if (etat == Player.STATE_READY) erreursConsecutives = 0;
+        }
+
+        @Override
+        public void onPlayerError(@NonNull PlaybackException erreur) {
+            Log.e(TAG, "Erreur de lecture : " + erreur.getErrorCodeName(), erreur);
+            erreursConsecutives++;
+            if (erreursConsecutives >= playlist.size()) {
+                Log.e(TAG, "Aucun morceau lisible dans la playlist, arrêt.");
+                arreter();
+                return;
+            }
+            // Fichier illisible : on passe au suivant
+            player.seekToNextMediaItem();
+            player.prepare();
+            player.play();
+        }
     }
 
     // --- GESTION PLAYLIST ---
 
     /** Remplace la playlist par une copie de la liste donnée et lance le morceau à l'index. */
     public void jouerPlaylist(List<MainActivity.Musique> nouvellePlaylist, int index) {
+        if (nouvellePlaylist.isEmpty()) return;
         playlist.clear();
         playlist.addAll(nouvellePlaylist);
         erreursConsecutives = 0;
-        jouerMusiqueALindex(index);
+
+        List<MediaItem> items = new ArrayList<>(playlist.size());
+        for (MainActivity.Musique musique : playlist) {
+            items.add(creerMediaItem(musique));
+        }
+        int depart = Math.max(0, Math.min(index, items.size() - 1));
+        player.setMediaItems(items, depart, 0);
+        player.prepare();
+        player.play();
     }
 
-    private void jouerMusiqueALindex(int index) {
-        if (playlist.isEmpty()) return;
-
-        if (index >= playlist.size()) {
-            index = 0;
-        } else if (index < 0) {
-            index = playlist.size() - 1;
+    private MediaItem creerMediaItem(MainActivity.Musique musique) {
+        MediaMetadata.Builder meta = new MediaMetadata.Builder()
+                .setTitle(musique.titre)
+                .setArtist(musique.artiste)
+                .setIsPlayable(true)
+                .setIsBrowsable(false);
+        if (logoPochette != null) {
+            // Logo Dayn.os comme pochette (remplace la pochette intégrée au MP3)
+            meta.setArtworkData(logoPochette, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
         }
-
-        currentIndex = index;
-        jouerMusique(playlist.get(currentIndex));
-    }
-
-    private void jouerMusique(MainActivity.Musique musique) {
-        musiqueActuelle = musique;
-        isPrepared = false;
-        lectureDemandee = true;
-        repriseApresPerteTemporaire = false;
-        mediaPlayer.reset();
-        try {
-            mediaPlayer.setDataSource(musique.cheminFichier);
-            mediaPlayer.prepareAsync(); // préparation hors du thread principal
-        } catch (Exception e) {
-            Log.e(TAG, "Impossible d'ouvrir " + musique.cheminFichier, e);
-            gererErreurLecture();
-        }
-    }
-
-    /** Passe au morceau suivant, sauf si toute la playlist est illisible. */
-    private void gererErreurLecture() {
-        isPrepared = false;
-        erreursConsecutives++;
-        if (erreursConsecutives >= playlist.size()) {
-            Log.e(TAG, "Aucun morceau lisible dans la playlist, arrêt.");
-            arreter();
-            return;
-        }
-        // Posté pour éviter une récursion si setDataSource échoue en boucle
-        handler.post(this::suivant);
+        return new MediaItem.Builder()
+                .setMediaId(musique.cheminFichier)
+                .setUri(musique.uri)
+                .setMediaMetadata(meta.build())
+                .build();
     }
 
     /** Retire un morceau (supprimé du téléphone) de la playlist ; stoppe la lecture si c'était lui. */
     public void retirerMusique(Uri uri) {
         if (uri == null) return;
-        boolean etaitActuelle = musiqueActuelle != null && uri.equals(musiqueActuelle.uri);
-
+        MainActivity.Musique actuelle = getMusiqueActuelle();
+        if (actuelle != null && uri.equals(actuelle.uri)) {
+            arreter();
+            return;
+        }
         for (int i = playlist.size() - 1; i >= 0; i--) {
             if (uri.equals(playlist.get(i).uri)) {
                 playlist.remove(i);
-                if (i < currentIndex) currentIndex--;
+                player.removeMediaItem(i);
             }
-        }
-
-        if (etaitActuelle) {
-            arreter();
         }
     }
 
+    /** Arrête tout : la notification disparaît et le service quitte le premier plan. */
     private void arreter() {
-        handler.removeCallbacksAndMessages(null);
-        lectureDemandee = false;
-        repriseApresPerteTemporaire = false;
-        isPrepared = false;
-        mediaPlayer.reset();
-        abandonnerFocus();
-        musiqueActuelle = null;
-        currentIndex = -1;
-        stopForeground(STOP_FOREGROUND_REMOVE);
+        player.stop();
+        player.clearMediaItems();
+        playlist.clear();
     }
 
     // --- CONTRÔLES ---
 
     public void suivant() {
-        jouerMusiqueALindex(getProchainIndex());
+        player.seekToNext();
     }
 
+    /** Après 3 s de lecture : retour au début du morceau, sinon morceau précédent. */
     public void precedent() {
-        if (isPrepared && mediaPlayer.getCurrentPosition() > 3000) {
-            mediaPlayer.seekTo(0);
-        } else {
-            jouerMusiqueALindex(currentIndex - 1);
-        }
+        player.seekToPrevious();
     }
 
-    /** Pause voulue par l'utilisateur (bouton, notification, casque débranché, perte durable du focus). */
     public void pause() {
-        repriseApresPerteTemporaire = false;
-        pauseInterne();
-    }
-
-    private void pauseInterne() {
-        lectureDemandee = false;
-        if (isPrepared && mediaPlayer.isPlaying()) {
-            mediaPlayer.pause();
-            if (musiqueActuelle != null) {
-                afficherNotification(musiqueActuelle.titre, false);
-            }
-        }
+        player.pause();
     }
 
     public void resume() {
-        if (musiqueActuelle == null) return;
-        repriseApresPerteTemporaire = false;
-        lectureDemandee = true; // si la préparation est en cours, la lecture démarrera à la fin
-        if (isPrepared && !mediaPlayer.isPlaying()) {
-            demarrerLecture();
-        }
+        if (player.getMediaItemCount() == 0) return;
+        if (player.getPlaybackState() == Player.STATE_IDLE) player.prepare();
+        player.play();
     }
 
     public boolean isPlaying() {
-        return isPrepared && mediaPlayer.isPlaying();
+        return player.isPlaying();
     }
 
+    @Nullable
     public MainActivity.Musique getMusiqueActuelle() {
-        return musiqueActuelle;
+        if (player == null || player.getMediaItemCount() == 0) return null;
+        int index = player.getCurrentMediaItemIndex();
+        return index >= 0 && index < playlist.size() ? playlist.get(index) : null;
     }
 
     public int getDuration() {
-        return isPrepared ? mediaPlayer.getDuration() : 0;
+        long duree = player.getDuration();
+        return duree == C.TIME_UNSET ? 0 : (int) duree;
     }
 
     public int getCurrentPosition() {
-        return isPrepared ? mediaPlayer.getCurrentPosition() : 0;
+        return (int) player.getCurrentPosition();
     }
 
     public void seekTo(int position) {
-        if (isPrepared) {
-            mediaPlayer.seekTo(position);
-        }
-    }
-
-    // --- NOTIFICATION & FOREGROUND SERVICE ---
-
-    private void creerCanalNotification() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationChannel channel = new NotificationChannel(
-                    CHANNEL_ID, "Lecteur MP3", NotificationManager.IMPORTANCE_LOW
-            );
-            NotificationManager manager = getSystemService(NotificationManager.class);
-            if (manager != null) {
-                manager.createNotificationChannel(channel);
-            }
-        }
-    }
-
-    private PendingIntent creerActionIntent(String action, int requestCode) {
-        Intent intent = new Intent(this, MusicService.class);
-        intent.setAction(action);
-        return PendingIntent.getService(
-                this,
-                requestCode,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-    }
-
-    private void afficherNotification(String titre, boolean enLecture) {
-        Intent openAppIntent = new Intent(this, MainActivity.class);
-        PendingIntent contentIntent = PendingIntent.getActivity(
-                this,
-                0,
-                openAppIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
-
-        int playPauseIcon = enLecture
-                ? android.R.drawable.ic_media_pause
-                : android.R.drawable.ic_media_play;
-        String playPauseLabel = enLecture ? "Pause" : "Lecture";
-
-        Notification notification = new NotificationCompat.Builder(this, CHANNEL_ID)
-                .setContentTitle(titre)
-                .setContentText(enLecture ? "En lecture" : "En pause")
-                .setSmallIcon(android.R.drawable.ic_media_play)
-                .setContentIntent(contentIntent)
-                .setOngoing(enLecture)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .addAction(android.R.drawable.ic_media_previous, "Précédent", creerActionIntent(ACTION_PREV, 1))
-                .addAction(playPauseIcon, playPauseLabel, creerActionIntent(ACTION_PLAY_PAUSE, 2))
-                .addAction(android.R.drawable.ic_media_next, "Suivant", creerActionIntent(ACTION_NEXT, 3))
-                .build();
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
-        } else {
-            startForeground(NOTIF_ID, notification);
-        }
+        player.seekTo(position);
     }
 
     public boolean isShuffle() {
-        return isShuffle;
+        return player.getShuffleModeEnabled();
     }
 
     public void toggleShuffle() {
-        isShuffle = !isShuffle;
+        player.setShuffleModeEnabled(!player.getShuffleModeEnabled());
     }
 
-    private int getProchainIndex() {
-        if (playlist.isEmpty()) return 0;
+    // --- REPRISE DE LECTURE (casque / voiture) ---
 
-        if (isShuffle && playlist.size() > 1) {
-            int nouvelIndex = currentIndex;
-            while (nouvelIndex == currentIndex) {
-                nouvelIndex = random.nextInt(playlist.size());
+    private void sauvegarderFileLecture() {
+        if (playlist.isEmpty()) return;
+        JSONArray morceaux = new JSONArray();
+        try {
+            for (MainActivity.Musique m : playlist) {
+                morceaux.put(new JSONObject()
+                        .put("titre", m.titre)
+                        .put("artiste", m.artiste == null ? JSONObject.NULL : m.artiste)
+                        .put("chemin", m.cheminFichier)
+                        .put("uri", m.uri.toString()));
             }
-            return nouvelIndex;
+            JSONObject file = new JSONObject()
+                    .put("morceaux", morceaux)
+                    .put("index", player.getCurrentMediaItemIndex())
+                    .put("position", player.getCurrentPosition());
+            Favoris.prefs(this).edit().putString(KEY_FILE_LECTURE, file.toString()).apply();
+        } catch (JSONException e) {
+            Log.w(TAG, "Sauvegarde de la file impossible", e);
         }
-        return currentIndex + 1;
     }
 
-    @Override
-    public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        unregisterReceiver(noisyReceiver);
-        abandonnerFocus();
-        if (mediaPlayer != null) {
-            mediaPlayer.release();
-            mediaPlayer = null;
+    @Nullable
+    private MediaSession.MediaItemsWithStartPosition restaurerFileLecture() {
+        String json = Favoris.prefs(this).getString(KEY_FILE_LECTURE, null);
+        if (json == null) return null;
+        try {
+            JSONObject file = new JSONObject(json);
+            JSONArray morceaux = file.getJSONArray("morceaux");
+            List<MainActivity.Musique> restaures = new ArrayList<>();
+            List<MediaItem> items = new ArrayList<>();
+            for (int i = 0; i < morceaux.length(); i++) {
+                JSONObject o = morceaux.getJSONObject(i);
+                MainActivity.Musique m = new MainActivity.Musique(
+                        o.getString("titre"),
+                        o.isNull("artiste") ? null : o.getString("artiste"),
+                        o.getString("chemin"),
+                        Uri.parse(o.getString("uri")));
+                restaures.add(m);
+                items.add(creerMediaItem(m));
+            }
+            if (items.isEmpty()) return null;
+            playlist.clear();
+            playlist.addAll(restaures);
+            erreursConsecutives = 0;
+            int index = Math.max(0, Math.min(file.optInt("index", 0), items.size() - 1));
+            return new MediaSession.MediaItemsWithStartPosition(items, index, file.optLong("position", 0));
+        } catch (JSONException e) {
+            Log.w(TAG, "File de lecture sauvegardée illisible", e);
+            return null;
         }
-        super.onDestroy();
+    }
+
+    // --- OUTILS ---
+
+    @Nullable
+    private byte[] lireRessource(int resId) {
+        try (InputStream in = getResources().openRawResource(resId);
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] tampon = new byte[8192];
+            int lus;
+            while ((lus = in.read(tampon)) != -1) out.write(tampon, 0, lus);
+            return out.toByteArray();
+        } catch (IOException e) {
+            Log.w(TAG, "Logo de pochette illisible", e);
+            return null;
+        }
     }
 }

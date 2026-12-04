@@ -14,6 +14,11 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.content.res.ColorStateList;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Matrix;
+import android.media.ExifInterface;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.ArrayAdapter;
@@ -28,6 +33,12 @@ import android.widget.Toast;
 import java.util.Locale;
 import androidx.annotation.NonNull;
 import androidx.activity.OnBackPressedCallback;
+import androidx.activity.result.PickVisualMediaRequest;
+import androidx.core.widget.ImageViewCompat;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.appcompat.widget.SearchView;
@@ -67,6 +78,11 @@ public class MainActivity extends AppCompatActivity {
     private static final int ONGLET_BIBLIOTHEQUE = 0;
     private static final int ONGLET_PLAYLISTS = 1;
     private static final int ONGLET_LIKED = 2;
+    private static final int ONGLET_TIP_TOP = 3;
+    private static final int TAILLE_TIP_TOP = 15;
+
+    private static final String FICHIER_PHOTO_PROFIL = "photo_profil.jpg";
+    private static final int TAILLE_PHOTO_PROFIL = 512; // px, largement suffisant pour un avatar
 
     // --- Connexion au MusicService ---
     private MusicService musicService;
@@ -89,11 +105,17 @@ public class MainActivity extends AppCompatActivity {
 
     public static class Musique {
         public String titre;
+        public String artiste; // null si inconnu
         public String cheminFichier;
         public Uri uri;
 
         public Musique(String titre, String cheminFichier, Uri uri) {
+            this(titre, null, cheminFichier, uri);
+        }
+
+        public Musique(String titre, String artiste, String cheminFichier, Uri uri) {
             this.titre = titre;
+            this.artiste = artiste;
             this.cheminFichier = cheminFichier;
             this.uri = uri;
         }
@@ -107,6 +129,15 @@ public class MainActivity extends AppCompatActivity {
     private Set<String> favorisPaths = new HashSet<>();
     private int ongletActuel = ONGLET_BIBLIOTHEQUE;
 
+    // Favori ajouté/retiré depuis le volet de notifications ou l'écran verrouillé -> l'app se met à jour
+    private final SharedPreferences.OnSharedPreferenceChangeListener favorisListener = (prefs, cle) -> {
+        if (Favoris.KEY_FAVORIS.equals(cle)) {
+            chargerFavoris();
+            mettreAJourCouleurLike();
+            if (ongletActuel == ONGLET_LIKED) appliquerFiltres();
+        }
+    };
+
     // --- Playlists : nom -> chemins des musiques (ordre d'ajout conservé) ---
     private final LinkedHashMap<String, List<String>> playlists = new LinkedHashMap<>();
     private String playlistOuverte = null; // null = on affiche la liste des playlists
@@ -116,6 +147,17 @@ public class MainActivity extends AppCompatActivity {
     private ListView listView;
     private TextView txtPlaylistOuverte;
     private OnBackPressedCallback retourPlaylistCallback;
+
+    // --- Tip Top : libellés "#1  Titre  ·  12 écoutes", parallèles à musiquesFiltrees ---
+    private final List<String> libellesTipTop = new ArrayList<>();
+    private ArrayAdapter<String> adapterTipTop;
+
+    // --- Photo de profil (sélecteur de photos du système, sans permission) ---
+    private ImageView imgProfile;
+    private final ActivityResultLauncher<PickVisualMediaRequest> choisirPhotoLauncher =
+            registerForActivityResult(new ActivityResultContracts.PickVisualMedia(), uri -> {
+                if (uri != null) enregistrerPhotoProfil(uri);
+            });
     private String rechercheActuelle = "";
 
     private CardView btnLikeCard;
@@ -124,7 +166,7 @@ public class MainActivity extends AppCompatActivity {
     private List<Musique> toutesLesMusiques;
     private List<Musique> musiquesFiltrees;
 
-    private TextView tabBibliotheque, tabPlaylists, tabLiked;
+    private TextView tabBibliotheque, tabPlaylists, tabLiked, tabTipTop;
     private TextView txtTitreActuel; private TextView txtTempsEcoule, txtDureeTotale;
     private SeekBar seekBar;
     private boolean isUserSeeking = false;
@@ -169,6 +211,7 @@ public class MainActivity extends AppCompatActivity {
 
         // 1. Charger les favoris et les playlists sauvegardés dès le démarrage
         chargerFavoris();
+        Favoris.prefs(this).registerOnSharedPreferenceChangeListener(favorisListener);
         chargerPlaylists();
 
         // Bouton retour : dans une playlist ouverte, on revient à la liste des playlists
@@ -185,10 +228,27 @@ public class MainActivity extends AppCompatActivity {
         ImageButton btnAddPlaylist = findViewById(R.id.btnAddPlaylist);
         btnAddPlaylist.setOnClickListener(v -> afficherDialogAjoutPlaylist());
 
-        ImageView imgProfile = findViewById(R.id.imgProfile);
-        imgProfile.setOnClickListener(v ->
-                Toast.makeText(this, "Changer de photo de profil (Bientôt disponible)", Toast.LENGTH_SHORT).show()
-        );
+        // Photo de profil : appui = choisir une photo, appui long = la retirer
+        imgProfile = findViewById(R.id.imgProfile);
+        afficherPhotoProfil();
+        imgProfile.setOnClickListener(v -> choisirPhotoLauncher.launch(
+                new PickVisualMediaRequest.Builder()
+                        .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE)
+                        .build()));
+        imgProfile.setOnLongClickListener(v -> {
+            File photo = new File(getFilesDir(), FICHIER_PHOTO_PROFIL);
+            if (!photo.exists()) return false;
+            new AlertDialog.Builder(this)
+                    .setTitle("Retirer la photo de profil ?")
+                    .setPositiveButton("Retirer", (d, w) -> {
+                        //noinspection ResultOfMethodCallIgnored
+                        photo.delete();
+                        afficherPhotoProfil();
+                    })
+                    .setNegativeButton("Annuler", null)
+                    .show();
+            return true;
+        });
         btnShuffle = findViewById(R.id.btnShuffle);
 
         btnShuffle.setOnClickListener(v -> {
@@ -232,12 +292,23 @@ public class MainActivity extends AppCompatActivity {
             appliquerFiltres();
         });
 
+        tabTipTop = findViewById(R.id.tabTipTop);
+        tabTipTop.setOnClickListener(v -> {
+            activerOnglet(tabTipTop);
+            ongletActuel = ONGLET_TIP_TOP;
+            appliquerFiltres();
+            if (musiquesFiltrees.isEmpty() && rechercheActuelle.isEmpty()) {
+                Toast.makeText(this, "Écoute quelques musiques pour remplir ton Tip Top", Toast.LENGTH_SHORT).show();
+            }
+        });
+
         activerOnglet(tabBibliotheque);
 
         // 3. Liste des musiques
         listView = findViewById(R.id.listViewMusics);
         adapter = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, musiquesFiltrees);
         adapterPlaylists = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, libellesPlaylistsAffiches);
+        adapterTipTop = new ArrayAdapter<>(this, android.R.layout.simple_list_item_1, libellesTipTop);
         listView.setAdapter(adapter);
 
         // Appui long : supprimer une playlist, retirer une musique de la playlist ouverte,
@@ -367,8 +438,8 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onStart() {
         super.onStart();
-        Intent intent = new Intent(this, MusicService.class);
-        startService(intent);
+        // Le service Media3 se met lui-même en premier plan pendant la lecture
+        Intent intent = new Intent(this, MusicService.class).setAction(MusicService.ACTION_BIND_LOCAL);
         bindService(intent, connection, Context.BIND_AUTO_CREATE);
     }
 
@@ -376,6 +447,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onResume() {
         super.onResume();
         synchroniserUI();
+        if (ongletActuel == ONGLET_TIP_TOP) appliquerFiltres(); // classement mis à jour au retour dans l'app
         handler.post(updateProgressRunnable);
     }
 
@@ -388,6 +460,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        Favoris.prefs(this).unregisterOnSharedPreferenceChangeListener(favorisListener);
         if (isBound) {
             unbindService(connection);
             isBound = false;
@@ -418,6 +491,7 @@ public class MainActivity extends AppCompatActivity {
         resetOnglet(tabBibliotheque);
         resetOnglet(tabPlaylists);
         resetOnglet(tabLiked);
+        if (tabTipTop != null) resetOnglet(tabTipTop);
         ongletActif.setTextColor(0xFFFFFFFF);
         ongletActif.setTypeface(null, android.graphics.Typeface.BOLD);
     }
@@ -432,6 +506,7 @@ public class MainActivity extends AppCompatActivity {
         String[] projection = {
                 MediaStore.Audio.Media._ID,
                 MediaStore.Audio.Media.TITLE,
+                MediaStore.Audio.Media.ARTIST,
                 MediaStore.Audio.Media.DATA
         };
         String selection = MediaStore.Audio.Media.IS_MUSIC + " != 0";
@@ -445,12 +520,18 @@ public class MainActivity extends AppCompatActivity {
         if (cursor != null) {
             int indexId = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID);
             int indexTitre = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE);
+            int indexArtiste = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST);
             int indexChemin = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA);
 
             while (cursor.moveToNext()) {
                 long id = cursor.getLong(indexId);
                 Uri contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id);
-                toutesLesMusiques.add(new Musique(cursor.getString(indexTitre), cursor.getString(indexChemin), contentUri));
+                String artiste = cursor.getString(indexArtiste);
+                if (artiste == null || artiste.isEmpty() || MediaStore.UNKNOWN_STRING.equals(artiste)) {
+                    artiste = null;
+                }
+                toutesLesMusiques.add(new Musique(cursor.getString(indexTitre), artiste,
+                        cursor.getString(indexChemin), contentUri));
             }
             cursor.close();
         }
@@ -526,6 +607,7 @@ public class MainActivity extends AppCompatActivity {
             chemins.remove(musique.cheminFichier);
         }
         sauvegarderPlaylists();
+        StatsEcoute.retirer(this, musique.cheminFichier);
         if (isBound && musicService != null) {
             musicService.retirerMusique(musique.uri);
         }
@@ -591,6 +673,29 @@ public class MainActivity extends AppCompatActivity {
             }
             if (listView.getAdapter() != adapterPlaylists) listView.setAdapter(adapterPlaylists);
             adapterPlaylists.notifyDataSetChanged();
+        } else if (ongletActuel == ONGLET_TIP_TOP) {
+            // Top 15 des musiques les plus écoutées (le rang ne change pas avec la recherche)
+            musiquesFiltrees.clear();
+            libellesTipTop.clear();
+            Map<String, Integer> compteurs = StatsEcoute.lire(this);
+            List<Musique> classees = new ArrayList<>();
+            for (Musique musique : toutesLesMusiques) {
+                Integer nb = compteurs.get(musique.cheminFichier);
+                if (nb != null && nb > 0) classees.add(musique);
+            }
+            Collections.sort(classees, (a, b) ->
+                    Integer.compare(compteurs.get(b.cheminFichier), compteurs.get(a.cheminFichier)));
+
+            for (int i = 0; i < classees.size() && i < TAILLE_TIP_TOP; i++) {
+                Musique musique = classees.get(i);
+                if (!requeteNettoyee.isEmpty() && !nettoyerTexte(musique.titre).contains(requeteNettoyee)) continue;
+                int nb = compteurs.get(musique.cheminFichier);
+                musiquesFiltrees.add(musique);
+                libellesTipTop.add("#" + (i + 1) + "   " + musique.titre
+                        + "   ·  " + nb + (nb > 1 ? " écoutes" : " écoute"));
+            }
+            if (listView.getAdapter() != adapterTipTop) listView.setAdapter(adapterTipTop);
+            adapterTipTop.notifyDataSetChanged();
         } else {
             musiquesFiltrees.clear();
 
@@ -630,6 +735,87 @@ public class MainActivity extends AppCompatActivity {
         txtPlaylistOuverte.setVisibility(dansUnePlaylist ? View.VISIBLE : View.GONE);
         if (dansUnePlaylist) txtPlaylistOuverte.setText("‹  " + playlistOuverte);
         retourPlaylistCallback.setEnabled(dansUnePlaylist);
+    }
+
+    // --- Photo de profil ---
+    private void afficherPhotoProfil() {
+        File photo = new File(getFilesDir(), FICHIER_PHOTO_PROFIL);
+        Bitmap bitmap = photo.exists() ? BitmapFactory.decodeFile(photo.getAbsolutePath()) : null;
+        if (bitmap != null) {
+            ImageViewCompat.setImageTintList(imgProfile, null); // pas de teinte blanche sur une vraie photo
+            imgProfile.setImageBitmap(bitmap);
+        } else {
+            imgProfile.setImageResource(android.R.drawable.ic_menu_camera);
+            ImageViewCompat.setImageTintList(imgProfile, ColorStateList.valueOf(0xFFFFFFFF));
+        }
+    }
+
+    /** Réduit la photo choisie, corrige son orientation et la copie dans le stockage privé de l'app. */
+    private void enregistrerPhotoProfil(Uri uri) {
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                Bitmap bitmap = decoderPhotoReduite(uri);
+                if (bitmap != null) {
+                    try (FileOutputStream out = new FileOutputStream(new File(getFilesDir(), FICHIER_PHOTO_PROFIL))) {
+                        ok = bitmap.compress(Bitmap.CompressFormat.JPEG, 90, out);
+                    }
+                }
+            } catch (IOException | SecurityException e) {
+                ok = false;
+            }
+            boolean succes = ok;
+            runOnUiThread(() -> {
+                if (succes) {
+                    afficherPhotoProfil();
+                } else {
+                    Toast.makeText(this, "Impossible de charger cette photo", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }).start();
+    }
+
+    private Bitmap decoderPhotoReduite(Uri uri) throws IOException {
+        // 1. Lire seulement les dimensions pour calculer le facteur de réduction
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inJustDecodeBounds = true;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            BitmapFactory.decodeStream(in, null, options);
+        }
+        int echantillon = 1;
+        while (options.outWidth / (echantillon * 2) >= TAILLE_PHOTO_PROFIL
+                && options.outHeight / (echantillon * 2) >= TAILLE_PHOTO_PROFIL) {
+            echantillon *= 2;
+        }
+
+        // 2. Décoder l'image réduite
+        BitmapFactory.Options optionsReduites = new BitmapFactory.Options();
+        optionsReduites.inSampleSize = echantillon;
+        Bitmap bitmap;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            bitmap = BitmapFactory.decodeStream(in, null, optionsReduites);
+        }
+        if (bitmap == null) return null;
+
+        // 3. Appliquer la rotation EXIF (photos prises en portrait par l'appareil photo)
+        int rotation = 0;
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in != null) {
+                int orientation = new ExifInterface(in).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                if (orientation == ExifInterface.ORIENTATION_ROTATE_90) rotation = 90;
+                else if (orientation == ExifInterface.ORIENTATION_ROTATE_180) rotation = 180;
+                else if (orientation == ExifInterface.ORIENTATION_ROTATE_270) rotation = 270;
+            }
+        } catch (IOException ignored) {
+            // pas d'EXIF lisible : on garde l'image telle quelle
+        }
+        if (rotation != 0) {
+            Matrix matrice = new Matrix();
+            matrice.postRotate(rotation);
+            bitmap = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrice, true);
+        }
+        return bitmap;
     }
 
     private void fermerPlaylist() {
@@ -779,9 +965,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void chargerFavoris() {
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        Set<String> saved = prefs.getStringSet(KEY_FAVORIS, new HashSet<>());
-        favorisPaths = new HashSet<>(saved);
+        favorisPaths = Favoris.lire(this);
     }
 
     private void sauvegarderFavoris() {
