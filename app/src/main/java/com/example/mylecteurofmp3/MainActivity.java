@@ -79,7 +79,7 @@ public class MainActivity extends AppCompatActivity {
     private static final int ONGLET_PLAYLISTS = 1;
     private static final int ONGLET_LIKED = 2;
     private static final int ONGLET_TIP_TOP = 3;
-    private static final int TAILLE_TIP_TOP = 15;
+    private static final int TAILLE_TIP_TOP = 100;
 
     private static final String FICHIER_PHOTO_PROFIL = "photo_profil.jpg";
     private static final int TAILLE_PHOTO_PROFIL = 512; // px, largement suffisant pour un avatar
@@ -674,7 +674,7 @@ public class MainActivity extends AppCompatActivity {
             if (listView.getAdapter() != adapterPlaylists) listView.setAdapter(adapterPlaylists);
             adapterPlaylists.notifyDataSetChanged();
         } else if (ongletActuel == ONGLET_TIP_TOP) {
-            // Top 15 des musiques les plus écoutées (le rang ne change pas avec la recherche)
+            // Top 100 des musiques les plus écoutées (le rang ne change pas avec la recherche)
             musiquesFiltrees.clear();
             libellesTipTop.clear();
             Map<String, Integer> compteurs = StatsEcoute.lire(this);
