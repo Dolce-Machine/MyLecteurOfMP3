@@ -36,7 +36,8 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
@@ -78,7 +79,10 @@ public class MusicService extends MediaSessionService {
 
     private boolean ecouteComptee = false; // l'écoute du morceau actuel a-t-elle déjà été comptée ?
     private int erreursConsecutives = 0;
-    private byte[] logoPochette; // logo Dayn.os affiché comme pochette (large icon)
+    // Logo Dayn.os affiché comme pochette (large icon). On passe une URI (fichier dans le cache)
+    // et non les octets : setArtworkData copie l'image dans CHAQUE MediaItem, ce qui saturait
+    // la mémoire (OutOfMemoryError) avec une grosse bibliothèque.
+    @Nullable private Uri logoPochette;
 
     public class MusicBinder extends Binder {
         public MusicService getService() {
@@ -131,7 +135,7 @@ public class MusicService extends MediaSessionService {
         // ni dans le volet ni sur l'écran verrouillé. On l'enregistre explicitement.
         addSession(mediaSession);
 
-        logoPochette = lireRessource(R.drawable.dayn_logo);
+        logoPochette = copierLogoDansLeCache();
         Favoris.prefs(this).registerOnSharedPreferenceChangeListener(favorisListener);
     }
 
@@ -364,7 +368,7 @@ public class MusicService extends MediaSessionService {
                 .setIsBrowsable(false);
         if (logoPochette != null) {
             // Logo Dayn.os comme pochette (remplace la pochette intégrée au MP3)
-            meta.setArtworkData(logoPochette, MediaMetadata.PICTURE_TYPE_FRONT_COVER);
+            meta.setArtworkUri(logoPochette);
         }
         return new MediaItem.Builder()
                 .setMediaId(musique.cheminFichier)
@@ -505,16 +509,21 @@ public class MusicService extends MediaSessionService {
 
     // --- OUTILS ---
 
+    /** Copie le logo Dayn.os dans le cache (une fois) et renvoie son URI file://. */
     @Nullable
-    private byte[] lireRessource(int resId) {
-        try (InputStream in = getResources().openRawResource(resId);
-             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+    private Uri copierLogoDansLeCache() {
+        File fichier = new File(getCacheDir(), "pochette_dayn.png");
+        if (fichier.exists() && fichier.length() > 0) return Uri.fromFile(fichier);
+        try (InputStream in = getResources().openRawResource(R.drawable.dayn_logo);
+             FileOutputStream out = new FileOutputStream(fichier)) {
             byte[] tampon = new byte[8192];
             int lus;
             while ((lus = in.read(tampon)) != -1) out.write(tampon, 0, lus);
-            return out.toByteArray();
+            return Uri.fromFile(fichier);
         } catch (IOException e) {
             Log.w(TAG, "Logo de pochette illisible", e);
+            //noinspection ResultOfMethodCallIgnored
+            fichier.delete(); // pas de fichier tronqué réutilisé au prochain lancement
             return null;
         }
     }
